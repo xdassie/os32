@@ -11,3 +11,7 @@ path = "kernel.rs"
 uart_16550 = { version = "0.8", default-features = false }
 pc-keyboard = { version = "0.9", default-features = false }
 spin = { version = "0.9", default-features = false, features = ["spin_mutex", "lazy"] }
+
+[profile.release]
+debug = true
+

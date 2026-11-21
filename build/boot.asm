@@ -13,6 +13,7 @@ extern rust_kernel_entry
 extern rust_kernel_irq
 extern validate_ring3_stack
 extern rust_gpf_handler
+extern rust_display_hardware_status
 
 %define VGA_ATTR       0x0F
 %define KERNEL_CS      0x08
@@ -20,6 +21,13 @@ extern rust_gpf_handler
 %define IDT_ENTRIES    48
 %define VGA_MEMORY     0xB8000
 %define TSS_SELECTOR   0x28
+
+; Multiboot memory map types
+%define MEM_MAP_AVAILABLE 0x1
+%define MEM_MAP_RESERVED  0x2
+%define MEM_MAP_ACPI_RECLAIMABLE 0x3
+%define MEM_MAP_ACPI 0x4
+%define MEM_MAP_BAD 0x5
 
 ; PIC ports
 %define PIC1_CMD       0x20
@@ -339,10 +347,146 @@ mb_header:
 align 4
 _start:
     cli
-
     ; Establish a valid stack immediately.
     mov esp, stack_top
     cld
+
+    ; EBX contains multiboot info pointer (from GRUB)
+    ; Parse memory map if present
+    push ebx              ; Save multiboot info pointer
+    mov eax, [ebx]        ; Load flags
+    test eax, 0x0004      ; Test MEM_MAP flag
+    jz .skip_mem_map
+
+    ; Memory map is present - multiboot v1 offsets: 44=length, 48=addr
+    mov eax, [ebx + 44]   ; mmap_length (offset 44)
+    mov [memory_map_length], eax
+    mov eax, [ebx + 48]   ; mmap_addr (offset 48)
+    mov [memory_map_addr], eax
+
+    ; Initialize usable memory bounds
+    mov eax, 0xFFFFFFFF
+    mov [usable_memory_start], eax
+    xor eax, eax
+    mov [usable_memory_end], eax
+
+    ; Parse memory map entries
+    xor ecx, ecx          ; entry count = 0
+    mov edi, memory_map_buffer
+    mov esi, [memory_map_addr]   ; esi = start of map
+    mov ebx, esi          ; ebx = start of map
+    add ebx, [memory_map_length]  ; ebx = end of map (start + length)
+    xor edx, edx          ; edx = bytes written to buffer
+
+.mem_map_loop:
+    ; Check if we've reached end of map
+    cmp esi, ebx
+    jge .mem_map_done
+
+    ; Check at least 4 bytes remain for size field
+    mov eax, ebx
+    sub eax, esi
+    cmp eax, 4
+    jl .mem_map_done
+
+    ; Read entry size (first 4 bytes)
+    mov eax, [esi]
+    
+    ; Validate: size field must be at least 20 (5*4 fields)
+    cmp eax, 20
+    jl .next_entry_size
+
+    ; Validate: entry fits within remaining map
+    add eax, 4            ; size field + data
+    cmp eax, ebx
+    ja .next_entry_size   ; Entry extends past map end
+
+    ; Check buffer capacity (max 204 entries * 20 bytes = 4080)
+    cmp edx, 4080
+    jge .next_entry_size  ; Buffer full, skip remaining
+
+    ; Copy entry to buffer (20 bytes: 5*4 fields, excluding size)
+    mov eax, [esi + 4]
+    mov [edi], eax        ; base_addr_lo
+    mov eax, [esi + 8]
+    mov [edi + 4], eax    ; base_addr_hi
+    mov eax, [esi + 12]
+    mov [edi + 8], eax    ; length_lo
+    mov eax, [esi + 16]
+    mov [edi + 12], eax   ; length_hi
+    mov eax, [esi + 20]
+    mov [edi + 16], eax   ; type
+
+    ; Check if this is available memory
+    mov eax, [edi + 16]
+    cmp eax, MEM_MAP_AVAILABLE
+    jne .next_entry
+
+    ; 32-bit only: skip if high bits set
+    mov eax, [edi + 4]    ; base_addr_hi
+    or eax, [edi + 12]    ; length_hi
+    jnz .next_entry
+
+    ; Track usable memory bounds
+    mov eax, [edi]        ; base_addr_lo
+    cmp eax, [usable_memory_start]
+    jae .update_end
+    mov [usable_memory_start], eax
+
+.update_end:
+    mov eax, [edi]        ; base_addr_lo
+    add eax, [edi + 8]    ; length_lo
+    cmp eax, [usable_memory_end]
+    jbe .next_entry
+    mov [usable_memory_end], eax
+
+.next_entry:
+    add edi, 20           ; Move buffer ptr (20 bytes per entry)
+    add edx, 20           ; Track bytes written
+.next_entry_size:
+    mov eax, [esi]        ; Entry size (data bytes after size field)
+    add eax, 4            ; Add 4 for size field itself
+    add esi, eax          ; Move to next entry
+    inc ecx
+    jmp .mem_map_loop
+
+.mem_map_done:
+    mov [memory_map_count], ecx
+
+    ; Abort if no usable memory found
+    mov eax, [usable_memory_end]
+    cmp eax, 0
+    jne .skip_mem_map     ; Jump past abort if we have usable memory
+
+.abort_no_memory:
+    ; Display error message before halting
+    pop ebx               ; Restore multiboot info pointer
+    mov edi, VGA_MEMORY
+    ; "NO USABLE MEMORY" at row 0, col 0 (each word: low=char, high=attr 0x07)
+    mov word [edi + 0], 0x474E      ; 'N' attr
+    mov word [edi + 2], 0x474F      ; 'O' attr
+    mov word [edi + 4], 0x4720      ; ' ' attr
+    mov word [edi + 6], 0x4755      ; 'U' attr
+    mov word [edi + 8], 0x4753      ; 'S' attr
+    mov word [edi + 10], 0x4741     ; 'A' attr
+    mov word [edi + 12], 0x4742     ; 'B' attr
+    mov word [edi + 14], 0x474C     ; 'L' attr
+    mov word [edi + 16], 0x4745     ; 'E' attr
+    mov word [edi + 18], 0x4720     ; ' ' attr
+    mov word [edi + 20], 0x474D     ; 'M' attr
+    mov word [edi + 22], 0x4745     ; 'E' attr
+    mov word [edi + 24], 0x474D     ; 'M' attr
+    mov word [edi + 26], 0x474F     ; 'O' attr
+    mov word [edi + 28], 0x4752     ; 'R' attr
+    mov word [edi + 30], 0x4759     ; 'Y' attr
+    
+    ; Halt
+    cli
+    .abort_loop:
+    jmp .abort_loop
+
+.skip_mem_map:
+    pop ebx               ; Restore multiboot info pointer
 
     ; Install our GDT before using our own selectors.
     call setup_gdt
@@ -452,7 +596,7 @@ setup_gdt:
     mov dword [tss + 4], ring0_stack_top  ; ESP0 (offset 4) - Ring 0 stack for interrupts
     mov word [tss + 8], KERNEL_DS         ; SS0 (offset 8) - Ring 0 data selector
     ; ESP1/SS1 and ESP2/SS2 not used (we don't have ring 1 or 2)
-    mov word [tss + 100], 104             ; I/O map base (offset 100)
+    mov word [tss + 102], 104             ; I/O map base (offset 102)
 
     ; Initialize TSS descriptor in GDT at offset 40 (selector 0x28)
     ; Format: byte 0-1=limit, 2-4=base[0:23], 5=access, 6=flags[0:3]|base[24:27], 7=base[28:31]
@@ -493,6 +637,7 @@ setup_gdt:
 ; ------------------------------------------------------------
 
 idt_handler_3:
+    pushad
     cli
     cld
 
@@ -559,8 +704,8 @@ idt_handler_3:
     mov al, dl
     mov ah, VGA_ATTR
     stosw
-
-    iret
+    popad
+    iretd
 
 ; ------------------------------------------------------------
 ; IDT handler macro
@@ -569,9 +714,8 @@ idt_handler_3:
 %macro IDT_HANDLER 1
 idt_handler_%1:
     cli
-    cld
-
     pushad
+    cld
     ; Print IDT number at row 20
     mov al, %1
     call PRINT_IDT_NUMBER
@@ -606,14 +750,12 @@ idt_handler_%1:
 
     popad
 
-    ; Remove error code from stack if present (adjusts esp for iret)
+    ; Remove error code from stack if present (adjusts esp for iretd)
 %if %1 == 8 || %1 == 10 || %1 == 11 || %1 == 12 || %1 == 13 || %1 == 14 || %1 == 17
     add esp, 4
 %endif
+    iretd
 
-.halt:
-    hlt
-    jmp .halt
 %endmacro
 
 ; Generate handlers for vectors 0-31
@@ -692,21 +834,58 @@ idt_handler_%1:
     ; Preserve interrupted general-purpose registers
     pushad
 
-    ; Send EOI to the correct PIC(s).
-    mov al, 0x20
-%if %1 >= 0x28
-    out PIC2_CMD, al       ; Slave PIC for IRQ 8-15
+    ; ----------------------------------------
+    ; Spurious IRQ7 detection (vector 0x27)
+    ; ----------------------------------------
+%if %1 = 0x27
+    mov al, 0x0B
+    out PIC1_CMD, al
+    in al, PIC1_CMD
+    test al, 0x80
+    jz %%spurious_irq7
 %endif
-    out PIC1_CMD, al       ; Master PIC
+
+    ; ----------------------------------------
+    ; Spurious IRQ15 detection (vector 0x2F)
+    ; ----------------------------------------
+%if %1 = 0x2F
+    mov al, 0x0B
+    out PIC2_CMD, al
+    in al, PIC2_CMD
+    test al, 0x80
+    jz %%spurious_irq15
+%endif
 
     ; Pass IRQ number = vector - 0x20
     push dword (%1 - 0x20)
     call rust_kernel_irq
-    add esp, 4             ; Remove argument
+    add esp, 4
 
-    ; Restore interrupted registers and return
+    ; Send EOI after servicing the device
+    mov al, 0x20
+%if %1 >= 0x28
+    out PIC2_CMD, al
+%endif
+    out PIC1_CMD, al
+
+    jmp %%restore
+
+    ; ----------------------------------------
+    ; Spurious IRQ7: no EOI required
+    ; ----------------------------------------
+%%spurious_irq7:
+    jmp %%restore
+
+    ; ----------------------------------------
+    ; Spurious IRQ15: master EOI only
+    ; ----------------------------------------
+%%spurious_irq15:
+    mov al, 0x20
+    out PIC1_CMD, al
+
+%%restore:
     popad
-    iret
+    iretd
 %endmacro
 
 IRQ_HANDLER 32, 0   ; Timer
@@ -867,38 +1046,39 @@ send_eoi:
     ret
 
 
-
-; ------------------------------------------------------------
-; Kernel handoff
-; ------------------------------------------------------------
-
 kernel:
     ; GDT and IDT have already been initialized.
     ; Initialize PIC before enabling interrupts.
     call setup_pic
-    call rust_kernel_entry
-    int 0x3
-    ; Continue after keypress
-    sti
 
-    ; Validate stack setup for ring 3 transition before IRET
+    ; Pass memory map info to Rust kernel
+    push dword [usable_memory_end]
+    push dword [usable_memory_start]
+    push dword memory_map_buffer
+    call rust_kernel_entry
+    add esp, 12
+
+    ; Validate stack setup for ring 3 transition before iretd
     ; Pass ring3_stack_top as parameter to validate_ring3_stack()
     ; This function will halt if validation fails
     push dword ring3_stack_top   ; Parameter: ring 3 stack pointer
     call validate_ring3_stack
     add esp, 4                   ; Clean up parameter
-    
-    ; Launch ring 3 task by building IRET frame on kernel stack
+
+    ; Display hardware status diagnostic and wait for keypress before ring 3
+    call rust_display_hardware_status
+
+    ; Launch ring 3 task by building iretd frame on kernel stack
     ; This properly transitions from ring 0 to ring 3
     push dword 0x23              ; User SS (0x20 | RPL 3)
     push dword ring3_stack_top   ; User ESP
     pushfd                       ; Push current EFLAGS
     pop eax
-    or eax, 0x200                ; Ensure IF is set
+    or eax, 0x202                ; Ensure IF is set
     push eax                     ; EFLAGS
     push dword 0x1B              ; User CS (0x18 | RPL 3)
     push dword ring3_task        ; User EIP
-    iret                         ; Transition to ring 3
+    iretd                         ; Transition to ring 3
 
 ; Ring 3 task - runs in user mode, increments counter
 ring3_task:
@@ -912,11 +1092,6 @@ ring3_task:
     jnz .ring3_delay
     ; Loop forever (timer interrupts will still work)
     jmp ring3_task
-
-; Return to ring 0 halt (unreachable, but for completeness)
-kernel_halt:
-    hlt
-    jmp kernel_halt
 
 ; ------------------------------------------------------------
 ; Read-only initialized data
@@ -968,6 +1143,20 @@ gdt_end:
 ; ------------------------------------------------------------
 
 section .bss align=4096
+
+; Memory map storage (before stack allocations)
+memory_map_addr:
+    resd 1             ; Address of multiboot memory map
+memory_map_length:
+    resd 1             ; Total length of memory map
+memory_map_buffer:
+    resb 4096          ; Buffer for memory map entries (max ~200 entries)
+memory_map_count:
+    resd 1             ; Number of valid entries
+usable_memory_start:
+    resd 1             ; Start of usable memory region
+usable_memory_end:
+    resd 1             ; End of usable memory region
 
 stack_bottom:
     resb 32768

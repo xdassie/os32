@@ -4,14 +4,30 @@
 
 use uart_16550::{Config, Uart16550};
 
-// VGA Text Mode constants
-const VGA_BUFFER: *mut u8 = 0xB8000 as *mut u8;
-const VGA_COLUMNS: usize = 80;
-const VGA_ROWS: usize = 25;
-const VGA_ATTR_WHITE: u8 = 0x0F;  // White on black
-const VGA_ATTR_GREEN: u8 = 0x0A;  // Light green on black
-const VGA_ATTR_BLUE: u8 = 0x0B;   // Light blue on black
-const VGA_ATTR_RED: u8 = 0x04;    // Light red on black
+// VGA module
+mod vga;
+use crate::vga::*;
+
+// REPL module for ring 0 debugging
+mod repl;
+
+// Memory map types (Multiboot specification)
+const MEM_AVAILABLE: u32 = 0x1;
+const MEM_RESERVED: u32 = 0x2;
+const MEM_ACPI_RECLAIMABLE: u32 = 0x3;
+const MEM_ACPI: u32 = 0x4;
+const MEM_BAD: u32 = 0x5;
+
+/// Memory map entry structure (20 bytes per entry, packed)
+#[repr(C)]
+#[derive(Copy, Clone)]
+struct MemoryMapEntry {
+    base_addr_lo: u32,   // Base address (low 32 bits)
+    base_addr_hi: u32,   // Base address (high 32 bits)
+    length_lo: u32,      // Length (low 32 bits)
+    length_hi: u32,      // Length (high 32 bits)
+    entry_type: u32,     // Type of memory region
+}
 
 // Moving display state
 static mut VGA_X: usize = 0;
@@ -22,18 +38,23 @@ static mut VGA_FRAME: u32 = 0;
 
 // GDT/IDT/TSS validation results with detailed diagnostics
 static mut GDT_VALID: bool = false;
-static mut GDT_BASE: u32 = 0;
-static mut GDT_LIMIT: u16 = 0;
+pub static mut GDT_BASE: u32 = 0;
+pub static mut GDT_LIMIT: u16 = 0;
 static mut IDT_VALID: bool = false;
-static mut IDT_BASE: u32 = 0;
-static mut IDT_LIMIT: u16 = 0;
+pub static mut IDT_BASE: u32 = 0;
+pub static mut IDT_LIMIT: u16 = 0;
 static mut IDT_CPL_VALID: bool = false;
 static mut IDT_CPL_CONFIG: u8 = 0;  // Stores DPL configuration info
 static mut TSS_VALID: bool = false;
-static mut TSS_SELECTOR: u16 = 0;
+pub static mut TSS_SELECTOR: u16 = 0;
 static mut TSS_CPL_VALID: bool = false;
-static mut TSS_ESP0: u32 = 0;        // Ring 0 stack pointer from TSS
-static mut TSS_SS0: u16 = 0;         // Ring 0 stack selector from TSS
+pub static mut TSS_ESP0: u32 = 0;        // Ring 0 stack pointer from TSS
+pub static mut TSS_SS0: u16 = 0;         // Ring 0 stack selector from TSS
+
+// Memory map state
+static mut MEMORY_MAP_BUFFER: *const MemoryMapEntry = core::ptr::null();
+pub static mut USABLE_MEMORY_START: u32 = 0;
+pub static mut USABLE_MEMORY_END: u32 = 0;
 
 // Ring 3 SS/ESP validation results with detailed diagnostics
 static mut RING3_SS_VALID: bool = false;
@@ -59,87 +80,6 @@ static mut IN_GPF_BROWSER: bool = false;
 // Ring 3 task counter (shared with bootloader)
 extern "C" {
     static ring3_task_counter: u32;
-}
-
-/// Clear VGA screen with spaces
-unsafe fn vga_clear() {
-    vga_clear_rows(0, VGA_ROWS);
-}
-
-/// Clear specific rows of the VGA display
-unsafe fn vga_clear_rows(start_row: usize, end_row: usize) {
-    let clamped_end = if end_row > VGA_ROWS { VGA_ROWS } else { end_row };
-    for y in start_row..clamped_end {
-        for x in 0..VGA_COLUMNS {
-            vga_write_char(x, y, b' ', VGA_ATTR_WHITE);
-        }
-    }
-}
-
-/// Write a character at position (x, y)
-unsafe fn vga_write_char(x: usize, y: usize, ch: u8, attr: u8) {
-    if x >= VGA_COLUMNS || y >= VGA_ROWS {
-        return;
-    }
-    let offset = (y * VGA_COLUMNS + x) * 2;
-    let addr = VGA_BUFFER as usize + offset;
-    *(addr as *mut u8) = ch;
-    *(addr as *mut u8).offset(1) = attr;
-}
-
-/// Write a string at position (x, y)
-unsafe fn vga_write_str(x: usize, y: usize, s: &[u8], attr: u8) {
-    let mut cx = x;
-    for &ch in s {
-        if cx >= VGA_COLUMNS {
-            break;
-        }
-        vga_write_char(cx, y, ch, attr);
-        cx += 1;
-    }
-}
-
-/// Write a 32-bit hex value at position (x, y)
-unsafe fn vga_write_hex32(x: usize, y: usize, val: u32, attr: u8) {
-    let digits: [u8; 8] = [
-        to_hex_digit(((val >> 28) & 0xF) as u8),
-        to_hex_digit(((val >> 24) & 0xF) as u8),
-        to_hex_digit(((val >> 20) & 0xF) as u8),
-        to_hex_digit(((val >> 16) & 0xF) as u8),
-        to_hex_digit(((val >> 12) & 0xF) as u8),
-        to_hex_digit(((val >> 8) & 0xF) as u8),
-        to_hex_digit(((val >> 4) & 0xF) as u8),
-        to_hex_digit((val & 0xF) as u8),
-    ];
-    for (i, &ch) in digits.iter().enumerate() {
-        if x + i < VGA_COLUMNS {
-            vga_write_char(x + i, y, ch, attr);
-        }
-    }
-}
-
-/// Write a 16-bit hex value at position (x, y)
-unsafe fn vga_write_hex16(x: usize, y: usize, val: u16, attr: u8) {
-    let digits: [u8; 4] = [
-        to_hex_digit(((val >> 12) & 0xF) as u8),
-        to_hex_digit(((val >> 8) & 0xF) as u8),
-        to_hex_digit(((val >> 4) & 0xF) as u8),
-        to_hex_digit((val & 0xF) as u8),
-    ];
-    for (i, &ch) in digits.iter().enumerate() {
-        if x + i < VGA_COLUMNS {
-            vga_write_char(x + i, y, ch, attr);
-        }
-    }
-}
-
-/// Convert a nibble to hex character
-fn to_hex_digit(n: u8) -> u8 {
-    if n < 10 {
-        b'0' + n
-    } else {
-        b'A' + (n - 10)
-    }
 }
 
 /// Validate GDT by reading GDTR
@@ -331,7 +271,9 @@ unsafe fn validate_tss_cpl() -> bool {
     // Validate CPL configuration:
     // - ESP0 should point to a valid ring 0 stack (non-zero, reasonable address)
     // - SS0 should be the kernel data selector (0x10 for our GDT)
-    let esp_valid = TSS_ESP0 != 0 && TSS_ESP0 < 0x10000000;  // Within first 256MB
+    let esp_valid = TSS_ESP0 != 0 
+        && TSS_ESP0 >= USABLE_MEMORY_START 
+        && TSS_ESP0 < USABLE_MEMORY_END;  // Within usable memory range (both bounds)
     let ss0_valid = TSS_SS0 == 0x10;  // Should be kernel data selector
     
     TSS_CPL_VALID = esp_valid && ss0_valid;
@@ -478,7 +420,9 @@ pub extern "C" fn validate_ring3_stack(ring3_esp: u32) {
         core::arch::asm!("mov {0}, esp", out(reg) current_esp);
         
         // Validate current kernel stack pointer
-        if current_esp == 0 || current_esp >= 0x10000000 {
+        if current_esp == 0 
+            || current_esp < USABLE_MEMORY_START 
+            || current_esp >= USABLE_MEMORY_END {
             // Halt on invalid kernel stack
             vga_write_str(0, 7, b"R3_STACK: FAIL err=1", VGA_ATTR_WHITE);
             core::arch::asm!("cli");
@@ -487,7 +431,9 @@ pub extern "C" fn validate_ring3_stack(ring3_esp: u32) {
         
         // Validate ring 3 stack pointer parameter
         // Note: Do not halt on failure - just record the validation result
-        if ring3_esp == 0 || ring3_esp >= 0x10000000 {
+        if ring3_esp == 0 
+            || ring3_esp < USABLE_MEMORY_START 
+            || ring3_esp >= USABLE_MEMORY_END {
             vga_write_str(0, 7, b"R3_STACK: FAIL err=2", VGA_ATTR_WHITE);
             RING3_ESP_VALID = false;
         } else {
@@ -495,7 +441,9 @@ pub extern "C" fn validate_ring3_stack(ring3_esp: u32) {
         }
         
         // Validate TSS ESP0 (ring 0 stack for interrupts from ring 3)
-        if TSS_ESP0 == 0 || TSS_ESP0 >= 0x10000000 {
+        if TSS_ESP0 == 0 
+            || TSS_ESP0 < USABLE_MEMORY_START 
+            || TSS_ESP0 >= USABLE_MEMORY_END {
             vga_write_str(0, 7, b"R3_STACK: FAIL err=3", VGA_ATTR_WHITE);
             core::arch::asm!("cli");
             loop {}
@@ -703,9 +651,319 @@ fn panic(_info: &core::panic::PanicInfo) -> ! {
     loop {}
 }
 
+/// Convert a small number to decimal string (max 3 digits)
+unsafe fn num_to_str(num: usize, buf: &mut [u8]) -> usize {
+    if num == 0 {
+        buf[0] = b'0';
+        return 1;
+    }
+    
+    let mut n = num;
+    let mut pos = 0;
+    
+    // Convert to string in reverse
+    while n > 0 && pos < 3 {
+        buf[pos] = b'0' + (n % 10) as u8;
+        n /= 10;
+        pos += 1;
+    }
+    
+    // Reverse
+    let mut i = 0;
+    let mut j = pos - 1;
+    while i < j {
+        let tmp = buf[i];
+        buf[i] = buf[j];
+        buf[j] = tmp;
+        i += 1;
+        j -= 1;
+    }
+    
+    pos
+}
+
+/// Display memory map on VGA (rows 14-21)
+unsafe fn display_memory_map(map_buffer: *const MemoryMapEntry, usable_start: u32, usable_end: u32) {
+    // Clear rows 14-21
+    vga_clear_rows(14, 22);
+    
+    // Print header
+    vga_write_str(0, 14, b"MEMORY MAP:", VGA_ATTR_BLUE);
+    
+    // Print usable range
+    vga_write_str(0, 15, b"Usable:", VGA_ATTR_WHITE);
+    vga_write_hex32(7, 15, usable_start, VGA_ATTR_GREEN);
+    vga_write_str(19, 15, b"-", VGA_ATTR_WHITE);
+    vga_write_hex32(21, 15, usable_end, VGA_ATTR_GREEN);
+    
+    // Count entries (walk until we hit zeroed entry or max)
+    let mut count: usize = 0;
+    let mut ptr = map_buffer;
+    const MAX_ENTRIES: usize = 204;
+    
+    while count < MAX_ENTRIES {
+        // Check if entry is zeroed (end of map)
+        let entry: MemoryMapEntry = core::ptr::read(ptr);
+        if entry.base_addr_lo == 0 && entry.base_addr_hi == 0 
+           && entry.length_lo == 0 && entry.length_hi == 0 && entry.entry_type == 0 {
+            break;
+        }
+        count += 1;
+        ptr = ptr.add(1);
+    }
+    
+    // Print count
+    vga_write_str(0, 16, b"Count:", VGA_ATTR_WHITE);
+    let mut count_buf = [0u8; 3];
+    let count_len = num_to_str(count, &mut count_buf);
+    vga_write_str(7, 16, &count_buf[..count_len], VGA_ATTR_GREEN);
+    
+    // Print entries (rows 17-21, 2 entries per row)
+    ptr = map_buffer;
+    let mut row = 17;
+    let mut col = 0;
+    
+    for i in 0..count.min(10) {
+        let entry: MemoryMapEntry = core::ptr::read(ptr);
+        let entry_type = entry.entry_type;
+        
+        // Type string
+        let type_str: &[u8] = match entry_type {
+            MEM_AVAILABLE => b"AVAIL",
+            MEM_RESERVED => b"RESV",
+            MEM_ACPI_RECLAIMABLE => b"ACPI_R",
+            MEM_ACPI => b"ACPI",
+            MEM_BAD => b"BAD",
+            _ => b"UNKWN",
+        };
+        
+        // Color based on type
+        let type_attr: u8 = match entry_type {
+            MEM_AVAILABLE => VGA_ATTR_GREEN,
+            MEM_BAD => VGA_ATTR_RED,
+            _ => VGA_ATTR_WHITE,
+        };
+        
+        if col == 0 {
+            // New row - print entry number
+            let mut num_buf = [0u8; 4];
+            let num_len = num_to_str(i, &mut num_buf);
+            for j in 0..num_len {
+                vga_write_char(j, row, num_buf[j], VGA_ATTR_WHITE);
+            }
+            vga_write_char(num_len, row, b':', VGA_ATTR_WHITE);
+            vga_write_char(num_len + 1, row, b' ', VGA_ATTR_WHITE);
+        }
+        
+        // Print type
+        vga_write_str(4 + col * 34, row, type_str, type_attr);
+        
+        // Print base address (8 hex digits - low 32 bits only for simplicity)
+        vga_write_hex32(11 + col * 34, row, entry.base_addr_lo, VGA_ATTR_WHITE);
+        
+        // Print length (8 hex digits - low 32 bits only)
+        vga_write_hex32(23 + col * 34, row, entry.length_lo, VGA_ATTR_WHITE);
+        
+        col += 1;
+        if col >= 2 {
+            col = 0;
+            row += 1;
+            if row >= 21 {
+                break;
+            }
+        }
+        
+        ptr = ptr.add(1);
+    }
+}
+
 #[no_mangle]
-pub extern "C" fn rust_kernel_entry() {
-    return;
+pub extern "C" fn rust_kernel_entry(
+    map_buffer: *const MemoryMapEntry,
+    usable_start: u32,
+    usable_end: u32,
+) {
+    unsafe {
+        // Store memory map info in statics for later use
+        MEMORY_MAP_BUFFER = map_buffer;
+        USABLE_MEMORY_START = usable_start;
+        USABLE_MEMORY_END = usable_end;
+
+        // Initialize validation state before any ring 3 operations
+        validate_gdt();
+        validate_idt();
+        validate_idt_cpl();
+        validate_tss();
+        validate_tss_cpl();
+        
+        // Display memory map before halting
+        display_memory_map(map_buffer, usable_start, usable_end);
+    }
+}
+
+/// Display hardware status diagnostic and wait for keypress
+/// Shows CPU, memory, PIC, GDT/IDT/TSS status on VGA
+/// Waits for a keypress (polling keyboard port) before returning
+#[no_mangle]
+pub extern "C" fn rust_display_hardware_status() {
+    unsafe {
+        // Clear rows 0-19 for diagnostic display
+        vga_clear_rows(0, 20);
+
+        // Row 0: "HARDWARE STATUS DIAGNOSTIC"
+        vga_write_str(0, 0, b"HARDWARE STATUS DIAGNOSTIC", VGA_ATTR_BLUE);
+
+        // Row 2: CPU info
+        vga_write_str(0, 2, b"CPU Vendor: ", VGA_ATTR_WHITE);
+        
+        // Get CPU vendor string (CPUID leaf 0)
+        let (ebx_val, edx_val, ecx_val): (u32, u32, u32);
+        core::arch::asm!(
+            "xor eax, eax",
+            "cpuid",
+            "mov {0}, ebx",
+            "mov {1}, edx",
+            "mov {2}, ecx",
+            out(reg) ebx_val,
+            out(reg) edx_val,
+            out(reg) ecx_val,
+            options(preserves_flags)
+        );
+        
+        // Print vendor string (12 bytes: EBX, EDX, ECX)
+        let vendor_bytes = [
+            (ebx_val & 0xFF) as u8,
+            ((ebx_val >> 8) & 0xFF) as u8,
+            ((ebx_val >> 16) & 0xFF) as u8,
+            ((ebx_val >> 24) & 0xFF) as u8,
+            (edx_val & 0xFF) as u8,
+            ((edx_val >> 8) & 0xFF) as u8,
+            ((edx_val >> 16) & 0xFF) as u8,
+            ((edx_val >> 24) & 0xFF) as u8,
+            (ecx_val & 0xFF) as u8,
+            ((ecx_val >> 8) & 0xFF) as u8,
+            ((ecx_val >> 16) & 0xFF) as u8,
+            ((ecx_val >> 24) & 0xFF) as u8,
+        ];
+        vga_write_str(14, 2, &vendor_bytes, VGA_ATTR_WHITE);
+
+        // Row 4: Memory info - usable range
+        vga_write_str(0, 4, b"Usable Memory: ", VGA_ATTR_WHITE);
+        vga_write_hex32(15, 4, USABLE_MEMORY_START, VGA_ATTR_GREEN);
+        vga_write_str(27, 4, b"-", VGA_ATTR_WHITE);
+        vga_write_hex32(29, 4, USABLE_MEMORY_END, VGA_ATTR_GREEN);
+
+        // Row 6: Memory map count
+        vga_write_str(0, 6, b"Memory Map Entries: ", VGA_ATTR_WHITE);
+        if !MEMORY_MAP_BUFFER.is_null() {
+            let mut count: usize = 0;
+            let mut ptr = MEMORY_MAP_BUFFER;
+            const MAX_ENTRIES: usize = 204;
+            
+            while count < MAX_ENTRIES {
+                let entry: MemoryMapEntry = core::ptr::read(ptr);
+                if entry.base_addr_lo == 0 && entry.base_addr_hi == 0 
+                   && entry.length_lo == 0 && entry.length_hi == 0 && entry.entry_type == 0 {
+                    break;
+                }
+                count += 1;
+                ptr = ptr.add(1);
+            }
+            
+            let mut count_buf = [0u8; 10];
+            let count_len = num_to_str(count, &mut count_buf);
+            vga_write_str(20, 6, &count_buf[..count_len], VGA_ATTR_GREEN);
+        } else {
+            vga_write_str(20, 6, b"0", VGA_ATTR_WHITE);
+        }
+
+        // Row 8: PIC status
+        vga_write_str(0, 8, b"PIC Masks (1/2): ", VGA_ATTR_WHITE);
+        
+        // Read PIC1 mask (port 0x21)
+        let pic1_mask: u8;
+        core::arch::asm!("in al, 0x21", "mov {}, al", out(reg_byte) pic1_mask);
+        
+        // Read PIC2 mask (port 0xA1)
+        let pic2_mask: u8;
+        core::arch::asm!("in al, 0xA1", "mov {}, al", out(reg_byte) pic2_mask);
+        
+        // Print PIC1 mask
+        let hi = to_hex_digit((pic1_mask >> 4) & 0xF);
+        let lo = to_hex_digit(pic1_mask & 0xF);
+        vga_write_char(17, 8, hi, VGA_ATTR_WHITE);
+        vga_write_char(18, 8, lo, VGA_ATTR_WHITE);
+        
+        // Print separator
+        vga_write_str(20, 8, b"/", VGA_ATTR_WHITE);
+        
+        // Print PIC2 mask
+        let hi = to_hex_digit((pic2_mask >> 4) & 0xF);
+        let lo = to_hex_digit(pic2_mask & 0xF);
+        vga_write_char(22, 8, hi, VGA_ATTR_WHITE);
+        vga_write_char(23, 8, lo, VGA_ATTR_WHITE);
+
+        // Row 10: GDT/IDT status
+        vga_write_str(0, 10, b"GDT Limit: ", VGA_ATTR_WHITE);
+        vga_write_hex16(11, 10, GDT_LIMIT, VGA_ATTR_WHITE);
+        vga_write_str(16, 10, b" IDT Limit: ", VGA_ATTR_WHITE);
+        vga_write_hex16(28, 10, IDT_LIMIT, VGA_ATTR_WHITE);
+
+        // Row 12: Current ring
+        vga_write_str(0, 12, b"Current Ring: ", VGA_ATTR_WHITE);
+        
+        // Get current ring from CS selector
+        let cs_selector: u16;
+        core::arch::asm!("mov {0}, cs", out(reg) cs_selector, options(preserves_flags));
+        let ring = (cs_selector & 0x3) as u8;
+        vga_write_char(14, 12, b'0' + ring, VGA_ATTR_WHITE);
+
+        // Row 14: Stack pointers
+        vga_write_str(0, 14, b"Current ESP: ", VGA_ATTR_WHITE);
+        let current_esp: u32;
+        core::arch::asm!("mov {0}, esp", out(reg) current_esp);
+        vga_write_hex32(13, 14, current_esp, VGA_ATTR_WHITE);
+
+        // Row 16: Validation summary
+        vga_write_str(0, 16, b"Validation: ", VGA_ATTR_WHITE);
+        let mut pos: usize = 12;
+        
+        if GDT_VALID {
+            vga_write_str(pos, 16, b"GDT=OK", VGA_ATTR_GREEN);
+            pos += 6;
+        } else {
+            vga_write_str(pos, 16, b"GDT=FAIL", VGA_ATTR_RED);
+            pos += 8;
+        }
+        
+        if IDT_VALID {
+            vga_write_str(pos, 16, b" IDT=OK", VGA_ATTR_GREEN);
+            pos += 7;
+        } else {
+            vga_write_str(pos, 16, b" IDT=FAIL", VGA_ATTR_RED);
+            pos += 9;
+        }
+        
+        if TSS_VALID {
+            vga_write_str(pos, 16, b" TSS=OK", VGA_ATTR_GREEN);
+        } else {
+            vga_write_str(pos, 16, b" TSS=FAIL", VGA_ATTR_RED);
+        }
+
+        // Run REPL for ring 0 debugging (VGA-only)
+        // Type 'help' for commands, 'continue' to exit to ring 3
+        let continue_to_ring3 = repl::run_repl();
+
+        // If user didn't type 'continue', wait for any keypress
+        if !continue_to_ring3 {
+            loop {
+                if poll_keyboard_key().is_some() {
+                    break;
+                }
+                core::arch::asm!("pause");
+            }
+        }
+    }
 }
 
 /// GPF (General Protection Fault) handler - vector 13 (0xD)

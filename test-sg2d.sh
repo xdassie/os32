@@ -19,21 +19,20 @@ echo "✓ ISO copied to /run/media/dave/SG2DISOS/BOOTISOS/os32.iso"
 echo ""
 
 echo "Unmounting USB drive partitions..."
-sudo umount /dev/sda1 /dev/sda2 2>/dev/null || true
+umount /dev/sda1 /dev/sda2 2>/dev/null || true
 echo "✓ USB drive unmounted"
 echo ""
 
 echo "=== Booting QEMU from USB drive ==="
 echo "Press 'l' for Loopback ISO Boot, then select os32.iso"
 echo ""
-echo "Running: sudo qemu-system-i386 -m 512  -hda /dev/sda -boot c"
-echo "(You will be prompted for your sudo password)"
+echo "Running: qemu-system-i386 -m 512  -hda /dev/sda -boot c"
 echo ""
 
-sudo qemu-system-i386 -m 512  -hda /dev/sda -boot c 
+qemu-system-i386 -m 512  -hda /dev/sda -boot c 
 
 echo ""
 echo "Remounting USB drive..."
-sudo mount /dev/sda1 /run/media/dave/SG2DBOOT 2>/dev/null || true
-sudo mount /dev/sda2 /run/media/dave/SG2DISOS 2>/dev/null || true
+mount /dev/sda1 /run/media/dave/SG2DBOOT 2>/dev/null || true
+mount /dev/sda2 /run/media/dave/SG2DISOS 2>/dev/null || true
 echo "✓ USB drive remounted"

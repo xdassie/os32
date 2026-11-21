@@ -1,134 +1,145 @@
-// REPL module: PS/2 keyboard driver + shell
+// REPL module: PS/2 keyboard driver + shell for ring 0 debugging
 use core::cell::RefCell;
 use pc_keyboard::{layouts::Us104Key, DecodedKey, HandleControl, ScancodeSet1};
 use spin::Mutex;
 use uart_16550::{Config, Uart16550};
 
-    const MAX_INPUT: usize = 256;
+const MAX_INPUT: usize = 256;
 
-    pub struct PS2Keyboard {
-        decoder: RefCell<pc_keyboard::PS2Keyboard<Us104Key, ScancodeSet1>>,
-    }
+pub struct PS2Keyboard {
+    decoder: RefCell<pc_keyboard::PS2Keyboard<Us104Key, ScancodeSet1>>,
+}
 
-    impl PS2Keyboard {
-        pub fn new() -> Self {
-            PS2Keyboard {
-                decoder: RefCell::new(pc_keyboard::PS2Keyboard::new(
-                    ScancodeSet1::new(),
-                    Us104Key,
-                    HandleControl::MapLettersToUnicode,
-                )),
-            }
-        }
-
-        pub fn process_byte(&self, byte: u8) -> Option<DecodedKey> {
-            let mut decoder = self.decoder.borrow_mut();
-            match decoder.add_byte(byte) {
-                Ok(Some(event)) => decoder.process_keyevent(event),
-                Ok(None) => None,
-                Err(_) => {
-                    decoder.clear();
-                    None
-                }
-            }
+impl PS2Keyboard {
+    pub fn new() -> Self {
+        PS2Keyboard {
+            decoder: RefCell::new(pc_keyboard::PS2Keyboard::new(
+                ScancodeSet1::new(),
+                Us104Key,
+                HandleControl::MapLettersToUnicode,
+            )),
         }
     }
 
-    pub static KEYBOARD: spin::Lazy<Mutex<PS2Keyboard>> = spin::Lazy::new(|| Mutex::new(PS2Keyboard::new()));
-
-    fn process_scancode(byte: u8) -> Option<char> {
-        let keyboard = KEYBOARD.lock();
-        match keyboard.process_byte(byte) {
-            Some(DecodedKey::Unicode(c)) => Some(c),
-            Some(DecodedKey::RawKey(pc_keyboard::KeyCode::Backspace)) => Some('\x08'),
-            Some(DecodedKey::RawKey(pc_keyboard::KeyCode::Return)) => Some('\n'),
-            _ => None,
-        }
-    }
-
-    fn poll_keyboard() -> Option<char> {
-        unsafe {
-            let status: u8;
-            core::arch::asm!(
-                "in al, dx",
-                out("al") status,
-                in("dx") 0x64u16,
-                options(nostack, preserves_flags)
-            );
-
-            if status & 0x01 != 0 {
-                let scancode: u8;
-                core::arch::asm!(
-                    "in al, dx",
-                    out("al") scancode,
-                    in("dx") 0x60u16,
-                    options(nostack, preserves_flags)
-                );
-                process_scancode(scancode)
-            } else {
+    pub fn process_byte(&self, byte: u8) -> Option<DecodedKey> {
+        let mut decoder = self.decoder.borrow_mut();
+        match decoder.add_byte(byte) {
+            Ok(Some(event)) => decoder.process_keyevent(event),
+            Ok(None) => None,
+            Err(_) => {
+                decoder.clear();
                 None
             }
         }
     }
+}
 
-    fn is_ascii_printable(c: char) -> bool {
-        c >= ' ' && c <= '~'
+pub static KEYBOARD: spin::Lazy<Mutex<PS2Keyboard>> = spin::Lazy::new(|| Mutex::new(PS2Keyboard::new()));
+
+fn process_scancode(byte: u8) -> Option<char> {
+    let keyboard = KEYBOARD.lock();
+    match keyboard.process_byte(byte) {
+        Some(DecodedKey::Unicode(c)) => Some(c),
+        Some(DecodedKey::RawKey(pc_keyboard::KeyCode::Backspace)) => Some('\x08'),
+        Some(DecodedKey::RawKey(pc_keyboard::KeyCode::Return)) => Some('\n'),
+        _ => None,
     }
+}
 
-    pub fn run_repl() {
-        let mut uart = unsafe { Uart16550::new_port(0x3F8).unwrap() };
-        uart.init(Config::default()).ok();
+fn poll_keyboard() -> Option<char> {
+    unsafe {
+        let status: u8;
+        core::arch::asm!(
+            "in al, dx",
+            out("al") status,
+            in("dx") 0x64u16,
+            options(nostack, preserves_flags)
+        );
 
-        uart.send_bytes_exact(b"OS32 REPL v0.1\r\n");
-        uart.send_bytes_exact(b"Type 'help' for available commands.\r\n");
-
-        let mut input = [0u8; MAX_INPUT];
-        let mut pos = 0;
-
-        loop {
-            uart.send_bytes_exact(b"> ");
-
-            pos = 0;
-            loop {
-                let key = poll_keyboard();
-
-                match key {
-                    Some('\n') => {
-                        uart.send_bytes_exact(b"\r\n");
-                        break;
-                    }
-                    Some('\x08') => {
-                        if pos > 0 {
-                            pos -= 1;
-                            uart.send_bytes_exact(b"\x08 \x08");
-                        }
-                    }
-                    Some(c) if is_ascii_printable(c) => {
-                        if pos < MAX_INPUT - 1 {
-                            input[pos] = c as u8;
-                            pos += 1;
-                            let buf = [c as u8];
-                            uart.send_bytes_exact(&buf);
-                        }
-                    }
-                    _ => {}
-                }
-            }
-
-            if pos > 0 {
-                let cmd = core::str::from_utf8(&input[..pos]).unwrap_or("");
-                match cmd {
-                    "help" => {
-                        uart.send_bytes_exact(b"Available commands:\r\n");
-                        uart.send_bytes_exact(b"  help    Show this help message\r\n");
-                    }
-                    _ => {
-                        uart.send_bytes_exact(b"Unknown command: ");
-                        uart.send_bytes_exact(cmd.as_bytes());
-                        uart.send_bytes_exact(b"\r\n");
-                        uart.send_bytes_exact(b"Type 'help' for available commands.\r\n");
-                    }
-                }
-            }
+        if status & 0x01 != 0 {
+            let scancode: u8;
+            core::arch::asm!(
+                "in al, dx",
+                out("al") scancode,
+                in("dx") 0x60u16,
+                options(nostack, preserves_flags)
+            );
+            process_scancode(scancode)
+        } else {
+            None
         }
     }
+}
+
+fn is_ascii_printable(c: char) -> bool {
+    c >= ' ' && c <= '~'
+}
+
+// External references to kernel statics
+extern "C" {
+    static GDT_BASE: u32;
+    static GDT_LIMIT: u16;
+    static IDT_BASE: u32;
+    static IDT_LIMIT: u16;
+    static TSS_SELECTOR: u16;
+    static TSS_ESP0: u32;
+    static TSS_SS0: u16;
+    static USABLE_MEMORY_START: u32;
+    static USABLE_MEMORY_END: u32;
+    static MEMORY_MAP_BUFFER: *const u8;
+}
+
+/// Convert a u8 to hex digit character
+fn to_hex_digit(n: u8) -> u8 {
+    if n < 10 {
+        b'0' + n
+    } else {
+        b'A' + (n - 10)
+    }
+}
+
+/// Write a 32-bit hex value to serial
+fn serial_write_hex32(uart: &mut Uart16550, val: u32) {
+    let digits: [u8; 8] = [
+        to_hex_digit(((val >> 28) & 0xF) as u8),
+        to_hex_digit(((val >> 24) & 0xF) as u8),
+        to_hex_digit(((val >> 20) & 0xF) as u8),
+        to_hex_digit(((val >> 16) & 0xF) as u8),
+        to_hex_digit(((val >> 12) & 0xF) as u8),
+        to_hex_digit(((val >> 8) & 0xF) as u8),
+        to_hex_digit(((val >> 4) & 0xF) as u8),
+        to_hex_digit((val & 0xF) as u8),
+    ];
+    uart.send_bytes_exact(&digits);
+}
+
+/// Write a 16-bit hex value to serial
+fn serial_write_hex16(uart: &mut Uart16550, val: u16) {
+    let digits: [u8; 4] = [
+        to_hex_digit(((val >> 12) & 0xF) as u8),
+        to_hex_digit(((val >> 8) & 0xF) as u8),
+        to_hex_digit(((val >> 4) & 0xF) as u8),
+        to_hex_digit((val & 0xF) as u8),
+    ];
+    uart.send_bytes_exact(&digits);
+}
+
+/// Parse a hex string to u32
+fn parse_hex(s: &str) -> Option<u32> {
+    let s = s.trim();
+    let s = if s.starts_with("0x") || s.starts_with("0X") {
+        &s[2..]
+    } else {
+        s
+    };
+    if s.is_empty() {
+        return Some(0);
+    }
+    u32::from_str_radix(s, 16).ok()
+}
+
+/// Parse arguments from command string
+fn parse_args(cmd: &str) -> Vec<&str> {
+    cmd.split_whitespace().collect()
+}
+

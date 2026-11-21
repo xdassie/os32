@@ -28,7 +28,7 @@ the current directory nor run any other commands when testing the program. DO NO
 | LODW | LOAD           | Load multiple registers from a wildcard | LODW <wildcard> |
 | REG  | PRINT          | Print values in all registers     | REG             |
 | PTC  | PATCH   | Edit a specific file only with the changes required according to the current context  | PTC r3    |
-| PLN  | PLAN          | Plan the given goal     | PLN <goal>             |
+| PLN  | PLAN          | Plan the given goal and update or create plan.md to reflect it. Include line numbers in the plan for existing file | PLN <goal>             |
 +-------+----------------+--------------------------------+------------------+
 7. When generating a plan, use the mnemonic format defined in (6) in this file to express the plan as far as possible (you are permitted to propose changes to the mnemonics but not change them without the user's consent)
 8. Never run cargo clean. If you suspect some kind of symbol or object file conflict, stop and alert the user.
