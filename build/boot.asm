@@ -1303,8 +1303,8 @@ kernel:
     pop eax
     ; Priority 4: Disable interrupts initially to isolate privilege transition
     ; Comment out IF flag to prevent timer interrupts during initial ring 3 test
-    ; or eax, 0x202                ; Ensure IF is set (DISABLED FOR TESTING)
-    or eax, 0x100                ; Set TF (trap flag) - single-step to trigger debug exception
+    or eax, 0x202                ; Ensure IF is set 
+  ;  or eax, 0x100                ; Set TF (trap flag) - single-step to trigger debug exception
     push eax                     ; EFLAGS
     push dword 0x1B              ; User CS (0x18 | RPL 3)
     push dword ring3_task        ; User EIP
