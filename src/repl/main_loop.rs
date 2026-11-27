@@ -234,6 +234,30 @@ pub fn run_repl() -> bool {
             "cr0" => cmd_cr0(&[]),
             "cr4" => cmd_cr4(&[]),
             "eflags" => cmd_eflags(&[]),
+            "jump" => {
+                // Parse 2 args: type (idt/tss) and number
+                let mut args: [&str; 2] = ["", ""];
+                let mut arg_count = 0;
+                for arg in args_str.split_whitespace() {
+                    if arg_count < 2 {
+                        args[arg_count] = arg;
+                        arg_count += 1;
+                    }
+                }
+                cmd_jump(&args[..arg_count])
+            }
+            "push" => {
+                // Parse 1 arg: value
+                let mut args: [&str; 1] = [""];
+                let mut arg_count = 0;
+                for arg in args_str.split_whitespace() {
+                    if arg_count < 1 {
+                        args[arg_count] = arg;
+                        arg_count += 1;
+                    }
+                }
+                cmd_push(&args[..arg_count])
+            }
             "dumpall" => cmd_dumpall(&[]),
             "hlt" => {
                 cmd_hlt(&[]);
@@ -245,6 +269,20 @@ pub fn run_repl() -> bool {
                 return cmd_continue(&[]);
             }
             "help" => cmd_help(&[]),
+            "gpfinfo" => cmd_gpfinfo(&[]),
+            "gpfgregs" => cmd_gpfgregs(&[]),
+            "gpfstack" => {
+                let mut args: [&str; 1] = [""];
+                let mut arg_count = 0;
+                for arg in args_str.split_whitespace() {
+                    if arg_count < 1 {
+                        args[arg_count] = arg;
+                        arg_count += 1;
+                    }
+                }
+                cmd_gpfstack(&args[..arg_count])
+            }
+            "gpfval" => cmd_gpfval(&[]),
             _ => {
                 unsafe {
                     vga_write_at_cursor(b"Unknown command. Type 'help' for list.\r\n");

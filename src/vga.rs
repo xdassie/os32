@@ -12,6 +12,9 @@ pub const VGA_ATTR_WHITE: u8 = 0x0F;  // White on black
 pub const VGA_ATTR_GREEN: u8 = 0x0A;  // Light green on black
 pub const VGA_ATTR_BLUE: u8 = 0x0B;   // Light blue on black
 pub const VGA_ATTR_RED: u8 = 0x04;    // Light red on black
+pub const VGA_ATTR_YELLOW: u8 = 0x0E; // Yellow on black
+pub const VGA_ATTR_CYAN: u8 = 0x0D;   // Cyan on black
+pub const VGA_ATTR_MAGENTA: u8 = 0x0C; // Magenta on black
 
 /// Convert a nibble to hex character
 #[inline]

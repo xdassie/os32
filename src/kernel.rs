@@ -2,11 +2,13 @@
 #![no_std]
 #![no_main]
 
-use uart_16550::{Config, Uart16550};
-
 // VGA module
 mod vga;
 use crate::vga::*;
+
+// Serial module
+mod serial;
+
 
 // REPL module for ring 0 debugging
 mod repl;
@@ -37,13 +39,13 @@ static mut VGA_DY: i32 = 1;
 static mut VGA_FRAME: u32 = 0;
 
 // GDT/IDT/TSS validation results with detailed diagnostics
-static mut GDT_VALID: bool = false;
+pub static mut GDT_VALID: bool = false;
 pub static mut GDT_BASE: u32 = 0;
 pub static mut GDT_LIMIT: u16 = 0;
-static mut IDT_VALID: bool = false;
+pub static mut IDT_VALID: bool = false;
 pub static mut IDT_BASE: u32 = 0;
 pub static mut IDT_LIMIT: u16 = 0;
-static mut IDT_CPL_VALID: bool = false;
+pub static mut IDT_CPL_VALID: bool = false;
 static mut IDT_CPL_CONFIG: u8 = 0;  // Stores DPL configuration info
 static mut TSS_VALID: bool = false;
 pub static mut TSS_SELECTOR: u16 = 0;
@@ -57,25 +59,25 @@ pub static mut USABLE_MEMORY_START: u32 = 0;
 pub static mut USABLE_MEMORY_END: u32 = 0;
 
 // Ring 3 SS/ESP validation results with detailed diagnostics
-static mut RING3_SS_VALID: bool = false;
-static mut RING3_SS_SELECTOR: u16 = 0;
-static mut RING3_SS_BASE: u32 = 0;
-static mut RING3_SS_LIMIT: u32 = 0;
-static mut RING3_SS_ACCESS: u8 = 0;
-static mut RING3_ESP_VALID: bool = false;
-static mut RING3_ESP: u32 = 0;
+pub static mut RING3_SS_VALID: bool = false;
+pub static mut RING3_SS_SELECTOR: u16 = 0;
+pub static mut RING3_SS_BASE: u32 = 0;
+pub static mut RING3_SS_LIMIT: u32 = 0;
+pub static mut RING3_SS_ACCESS: u8 = 0;
+pub static mut RING3_ESP_VALID: bool = false;
+pub static mut RING3_ESP: u32 = 0;
 
 // GPF Stack Browser state
-static mut GPF_ERROR_CODE: u32 = 0;
-static mut GPF_CR2: u32 = 0;
-static mut GPF_SS: u16 = 0;
-static mut GPF_ESP: u32 = 0;
-static mut GPF_EFLAGS: u32 = 0;
-static mut GPF_CS: u16 = 0;
-static mut GPF_EIP: u32 = 0;
-static mut GPF_STACK_OFFSET: i32 = 0;
-static mut GPF_ORIGINAL_ESP: u32 = 0;
-static mut IN_GPF_BROWSER: bool = false;
+pub static mut GPF_ERROR_CODE: u32 = 0;
+pub static mut GPF_CR2: u32 = 0;
+pub static mut GPF_SS: u16 = 0;
+pub static mut GPF_ESP: u32 = 0;
+pub static mut GPF_EFLAGS: u32 = 0;
+pub static mut GPF_CS: u16 = 0;
+pub static mut GPF_EIP: u32 = 0;
+pub static mut GPF_STACK_OFFSET: i32 = 0;
+pub static mut GPF_ORIGINAL_ESP: u32 = 0;
+pub static mut IN_GPF_BROWSER: bool = false;
 
 // Ring 3 task counter (shared with bootloader)
 extern "C" {
@@ -417,7 +419,7 @@ pub extern "C" fn validate_ring3_stack(ring3_esp: u32) {
         
         // Get current ESP (kernel stack pointer)
         let current_esp: u32;
-        core::arch::asm!("mov {0}, esp", out(reg) current_esp);
+        core::arch::asm!("mov {0:e}, esp", out(reg) current_esp);
         
         // Validate current kernel stack pointer
         if current_esp == 0 
@@ -798,6 +800,7 @@ pub extern "C" fn rust_kernel_entry(
         
         // Display memory map before halting
         display_memory_map(map_buffer, usable_start, usable_end);
+	repl::run_repl();
     }
 }
 
@@ -821,9 +824,9 @@ pub extern "C" fn rust_display_hardware_status() {
         core::arch::asm!(
             "xor eax, eax",
             "cpuid",
-            "mov {0}, ebx",
-            "mov {1}, edx",
-            "mov {2}, ecx",
+            "mov {0:e}, ebx",
+            "mov {1:e}, edx",
+            "mov {2:e}, ecx",
             out(reg) ebx_val,
             out(reg) edx_val,
             out(reg) ecx_val,
@@ -914,14 +917,14 @@ pub extern "C" fn rust_display_hardware_status() {
         
         // Get current ring from CS selector
         let cs_selector: u16;
-        core::arch::asm!("mov {0}, cs", out(reg) cs_selector, options(preserves_flags));
+        core::arch::asm!("mov {0:x}, cs", out(reg) cs_selector, options(preserves_flags));
         let ring = (cs_selector & 0x3) as u8;
         vga_write_char(14, 12, b'0' + ring, VGA_ATTR_WHITE);
 
         // Row 14: Stack pointers
         vga_write_str(0, 14, b"Current ESP: ", VGA_ATTR_WHITE);
         let current_esp: u32;
-        core::arch::asm!("mov {0}, esp", out(reg) current_esp);
+        core::arch::asm!("mov {0:e}, esp", out(reg) current_esp);
         vga_write_hex32(13, 14, current_esp, VGA_ATTR_WHITE);
 
         // Row 16: Validation summary
@@ -950,17 +953,218 @@ pub extern "C" fn rust_display_hardware_status() {
             vga_write_str(pos, 16, b" TSS=FAIL", VGA_ATTR_RED);
         }
 
-        // Run REPL for ring 0 debugging (VGA-only)
-        // Type 'help' for commands, 'continue' to exit to ring 3
-        let continue_to_ring3 = repl::run_repl();
+    }
+}
 
-        // If user didn't type 'continue', wait for any keypress
-        if !continue_to_ring3 {
-            loop {
-                if poll_keyboard_key().is_some() {
-                    break;
+/// Disassemble x86 instructions at a given address
+/// Displays up to 9 instructions starting at row `start_row`
+unsafe fn disassemble_at_eip(eip: u32, start_row: usize) {
+    // Simple manual x86 disassembly - just show bytes and basic opcodes
+    let mut current_addr = eip;
+    for i in 0..9 {
+        let row = start_row + i;
+        if row >= 23 {
+            break;
+        }
+        
+        // Clear the row
+        for col in 0..80 {
+            vga_write_char(col, row, b' ', VGA_ATTR_WHITE);
+        }
+        
+        // Read instruction bytes (up to 15 bytes)
+        let mut bytes = [0u8; 15];
+        
+        // Read bytes from memory at instruction address
+        for j in 0..15 {
+            let addr = current_addr + j as u32;
+            let byte_val: u8;
+            core::arch::asm!(
+                "mov {0}, byte ptr [{1}]",
+                out(reg_byte) byte_val,
+                in(reg) addr,
+                options(nostack, preserves_flags)
+            );
+            bytes[j] = byte_val;
+        }
+        
+        // Display address
+        vga_write_str(0, row, b"  ", VGA_ATTR_WHITE);
+        vga_write_hex32(2, row, current_addr, VGA_ATTR_GREEN);
+        vga_write_str(10, row, b": ", VGA_ATTR_WHITE);
+        
+        // Get mnemonic based on first byte
+        let (mnemonic, operand_size): (&[u8], usize) = match bytes[0] {
+            0x00..=0x05 => (b"add", 1),
+            0x07 => (b"push es", 1),
+            0x08..=0x0D => (b"or", 1),
+            0x0F => (b"2byte", 2), // Prefix for 2-byte opcodes
+            0x10..=0x15 => (b"adc", 1),
+            0x17 => (b"push cs", 1),
+            0x18..=0x1D => (b"sbb", 1),
+            0x20..=0x25 => (b"and", 1),
+            0x27 => (b"daa", 1),
+            0x28..=0x2D => (b"sub", 1),
+            0x30..=0x35 => (b"xor", 1),
+            0x37 => (b"aaa", 1),
+            0x38..=0x3D => (b"cmp", 1),
+            0x40..=0x47 => (b"inc reg", 1),
+            0x48..=0x4F => (b"dec reg", 1),
+            0x50..=0x57 => (b"push r", 1),
+            0x58..=0x5F => (b"pop r", 1),
+            0x60 => (b"pusha", 1),
+            0x61 => (b"popa", 1),
+            0x68 => (b"push32", 5),
+            0x6A => (b"push8", 2),
+            0x80..=0x83 => (b"grp", 2),
+            0x84..=0x85 => (b"test", 1),
+            0x86..=0x87 => (b"xchg", 1),
+            0x88..=0x8B => (b"mov", 1),
+            0x8C..=0x8D => (b"mov/lea", 1),
+            0x8E => (b"mov s", 1),
+            0x8F => (b"pop m", 1),
+            0x90 => (b"nop", 1),
+            0x91..=0x97 => (b"xchg e", 1),
+            0x98 => (b"cbw", 1),
+            0x99 => (b"cwd", 1),
+            0x9A => (b"call f", 6),
+            0xC3 => (b"ret", 1),
+            0xC7 => (b"mov i", 2),
+            0xCD => (b"int", 2),
+            0xE8 => (b"call", 5),
+            0xE9 => (b"jmp", 5),
+            0xEA => (b"jmp f", 6),
+            0xEB => (b"jmp8", 2),
+            0xF4 => (b"hlt", 1),
+            _ => (b"???", 1),
+        };
+        
+        vga_write_str(12, row, mnemonic, VGA_ATTR_CYAN);
+        
+        // Display raw bytes
+        let bytes_col = 45;
+        vga_write_str(bytes_col, row, b"  ; ", VGA_ATTR_WHITE);
+        for j in 0..operand_size.min(6) {
+            let byte_pos = bytes_col + 3 + j * 3;
+            if byte_pos < 78 {
+                let digit_hi = (bytes[j] >> 4) & 0xF;
+                let digit_lo = bytes[j] & 0xF;
+                let c_hi = if digit_hi < 10 { b'0' + digit_hi } else { b'A' + (digit_hi - 10) };
+                let c_lo = if digit_lo < 10 { b'0' + digit_lo } else { b'A' + (digit_lo - 10) };
+                vga_write_char(byte_pos, row, c_hi, VGA_ATTR_BLUE);
+                vga_write_char(byte_pos + 1, row, c_lo, VGA_ATTR_BLUE);
+                if j < operand_size.min(6) - 1 {
+                    vga_write_char(byte_pos + 2, row, b' ', VGA_ATTR_BLUE);
                 }
-                core::arch::asm!("pause");
+            }
+        }
+        
+        // Advance by instruction size (simplified)
+        current_addr += operand_size as u32;
+    }
+}
+
+/// Debug exception (INT 1) handler - displays debug screen
+/// Called from assembly wrapper which pushes the exception frame
+#[no_mangle]
+pub extern "C" fn rust_debug_handler(
+    error_code: u32,
+    ss: u16,
+    esp: u32,
+    eflags: u32,
+    cs: u16,
+    eip: u32,
+    original_esp: u32,
+) {
+    unsafe {
+        // Clear entire screen for debug display
+        vga_clear_rows(0, 25);
+
+        // Row 0: Header
+        vga_write_str(0, 0, b"=== DEBUG EXCEPTION (INT 1) ===", VGA_ATTR_BLUE);
+
+        // Row 2: Exception info
+        vga_write_str(0, 2, b"Exception: DEBUG (vector 1)", VGA_ATTR_WHITE);
+        vga_write_str(0, 24, b"Error Code:", VGA_ATTR_WHITE);
+        vga_write_hex32(34, 2, error_code, VGA_ATTR_WHITE);
+
+        // Row 4: Instruction pointer and CS
+        vga_write_str(0, 4, b"Faulting EIP: ", VGA_ATTR_WHITE);
+        vga_write_hex32(14, 4, eip, VGA_ATTR_YELLOW);
+        vga_write_str(0, 24, b"CS Selector:", VGA_ATTR_WHITE);
+        vga_write_hex16(36, 4, cs, VGA_ATTR_YELLOW);
+
+        // Row 6: Stack info
+        vga_write_str(0, 6, b"Stack Pointer (ESP): ", VGA_ATTR_WHITE);
+        vga_write_hex32(19, 6, esp, VGA_ATTR_CYAN);
+        vga_write_str(0, 24, b"SS Selector:", VGA_ATTR_WHITE);
+        vga_write_hex16(36, 6, ss, VGA_ATTR_CYAN);
+
+        // Row 8: EFLAGS
+        vga_write_str(0, 8, b"EFLAGS: ", VGA_ATTR_WHITE);
+        vga_write_hex32(8, 8, eflags, VGA_ATTR_WHITE);
+        
+        // Decode some important flags
+        vga_write_str(0, 24, b"TF=", VGA_ATTR_WHITE);
+        let tf = ((eflags >> 8) & 1) != 0;
+        vga_write_char(27, 8, if tf { b'1' } else { b'0' }, VGA_ATTR_WHITE);
+        
+        vga_write_str(29, 8, b"IF=", VGA_ATTR_WHITE);
+        let if_flag = ((eflags >> 9) & 1) != 0;
+        vga_write_char(32, 8, if if_flag { b'1' } else { b'0' }, VGA_ATTR_WHITE);
+        
+        vga_write_str(34, 8, b"DF=", VGA_ATTR_WHITE);
+        let df = ((eflags >> 10) & 1) != 0;
+        vga_write_char(37, 8, if df { b'1' } else { b'0' }, VGA_ATTR_WHITE);
+        
+        vga_write_str(39, 8, b"NT=", VGA_ATTR_WHITE);
+        let nt = ((eflags >> 14) & 1) != 0;
+        vga_write_char(42, 8, if nt { b'1' } else { b'0' }, VGA_ATTR_WHITE);
+
+        // Row 10: Original ESP (pre-interrupt)
+        vga_write_str(0, 10, b"Original ESP: ", VGA_ATTR_WHITE);
+        vga_write_hex32(14, 10, original_esp, VGA_ATTR_GREEN);
+
+        // Row 11: Privilege level
+        let ring = cs & 0x3;
+        vga_write_str(0, 11, b"Privilege Level: Ring ", VGA_ATTR_WHITE);
+        vga_write_char(23, 11, b'0' + ring as u8, VGA_ATTR_WHITE);
+
+        // Row 13: Disassembly header
+        vga_write_str(0, 13, b"=== DISASSEMBLY at EIP ===", VGA_ATTR_MAGENTA);
+
+        // Rows 14-22: Disassembly (9 instructions)
+        disassemble_at_eip(eip, 14);
+
+        // Row 23: Stack dump (first 8 words at fault ESP)
+        vga_write_str(0, 23, b"Stack at ESP:", VGA_ATTR_WHITE);
+        
+        let stack_ptr = esp as *const u32;
+        for i in 0..4 {
+            if !stack_ptr.is_null() {
+                let offset_val: u32;
+                let ptr = stack_ptr.add(i);
+                core::arch::asm!(
+                    "mov {0:e}, [{1:e}]",
+                    out(reg) offset_val,
+                    in(reg) ptr,
+                    options(nostack)
+                );
+                let col = i * 12;
+                vga_write_str(col, 24, b"  ", VGA_ATTR_CYAN);
+                vga_write_hex32(col + 2, 24, offset_val, VGA_ATTR_CYAN);
+            }
+        }
+
+        // Wait for keypress
+        loop {
+            let status: u8;
+            core::arch::asm!("in al, 0x64", "mov {}, al", out(reg_byte) status);
+            if (status & 1) != 0 {
+                // Keyboard buffer has data
+                let _scancode: u8;
+                core::arch::asm!("in al, 0x60", "mov {}, al", out(reg_byte) _scancode);
+                break;
             }
         }
     }
@@ -996,930 +1200,9 @@ pub extern "C" fn rust_gpf_handler(
         GPF_CR2 = cr2_val;
     }
 
-    // Initial display
-    unsafe { gpf_browser_display(); }
-
-    // Keep IRQs enabled for keyboard input
-    unsafe {
-        core::arch::asm!("sti");
-    }
-
-    // Main loop - wait for keyboard input
-    loop {
-        unsafe {
-            // Poll keyboard
-            if let Some(key) = poll_keyboard_key() {
-                match key {
-                    'm' | 'M' => {
-                        // Show menu
-                        gpf_show_menu();
-                    }
-                    '1' => {
-                        // Disable interrupts
-                        core::arch::asm!("cli");
-                        gpf_print_status(b"Interrupts DISABLED", VGA_ATTR_RED);
-                    }
-                    '2' => {
-                        // Enable interrupts
-                        core::arch::asm!("sti");
-                        gpf_print_status(b"Interrupts ENABLED", VGA_ATTR_GREEN);
-                    }
-                    '3' => {
-                        // Print all CPU registers to VGA
-                        gpf_print_registers_vga();
-                    }
-                    '4' => {
-                        // Print all CPU registers to serial
-                        gpf_print_registers_serial();
-                    }
-                    '5' => {
-                        // Print stack dump to serial
-                        gpf_print_stack_serial();
-                    }
-                    '6' => {
-                        // Halt CPU
-                        gpf_print_status(b"HALTING CPU...", VGA_ATTR_RED);
-                        core::arch::asm!("hlt");
-                    }
-                    '7' => {
-                        // Print GPF fault info to serial
-                        gpf_print_info_serial();
-                    }
-                    '8' => {
-                        // Print kernel validation info to serial
-                        gpf_print_validation_serial();
-                    }
-                    'r' | 'R' => {
-                        // Reset stack offset
-                        GPF_STACK_OFFSET = 0;
-                        gpf_browser_display();
-                    }
-                    '\x1B' => {
-                        // ESC - halt
-                        gpf_print_status(b"ESC pressed - HALTING", VGA_ATTR_RED);
-                        core::arch::asm!("hlt");
-                    }
-                    '\n' | '\r' => {
-                        // Enter - refresh display
-                        gpf_browser_display();
-                    }
-                    '+' | '=' => {
-                        GPF_STACK_OFFSET = GPF_STACK_OFFSET.wrapping_add(4);
-                        gpf_browser_display();
-                    }
-                    '-' | '_' => {
-                        GPF_STACK_OFFSET = GPF_STACK_OFFSET.wrapping_sub(4);
-                        gpf_browser_display();
-                    }
-                    'w' | 'W' => {
-                        GPF_STACK_OFFSET = GPF_STACK_OFFSET.wrapping_sub(4);
-                        gpf_browser_display();
-                    }
-                    's' | 'S' => {
-                        GPF_STACK_OFFSET = GPF_STACK_OFFSET.wrapping_add(4);
-                        gpf_browser_display();
-                    }
-                    ' ' => {
-                        GPF_STACK_OFFSET = GPF_STACK_OFFSET.wrapping_add(16);
-                        gpf_browser_display();
-                    }
-                    ',' => {
-                        GPF_STACK_OFFSET = GPF_STACK_OFFSET.wrapping_sub(16);
-                        gpf_browser_display();
-                    }
-                    _ => {}
-                }
-            }
-            // Small delay to prevent busy-waiting
-            core::arch::asm!("pause");
-        }
-    }
-}
-
-/// Poll for a single keyboard character from PS/2 port
-unsafe fn poll_keyboard_key() -> Option<char> {
-    // Check if keyboard has data (KBD_STATUS port 0x64, bit 0 = output buffer full)
-    let status: u8;
-    core::arch::asm!("in al, 0x64", "mov {}, al", out(reg_byte) status);
-    
-    if status & 0x01 != 0 {
-        // Data available, read scancode from data port 0x60
-        let scancode: u8;
-        core::arch::asm!("in al, 0x60", "mov {}, al", out(reg_byte) scancode);
-        
-        // Ignore break codes (0x80 set)
-        if scancode & 0x80 != 0 {
-            return None;
-        }
-        
-        // AT keyboard scancode to character mapping (set 1)
-        match scancode {
-            // Numbers
-            0x02 => Some('1'),
-            0x03 => Some('2'),
-            0x04 => Some('3'),
-            0x05 => Some('4'),
-            0x06 => Some('5'),
-            0x07 => Some('6'),
-            0x08 => Some('7'),
-            0x09 => Some('8'),
-            0x0A => Some('9'),
-            0x0B => Some('0'),
-            0x0C => Some('-'),
-            0x0D => Some('='),
-            
-            // Letters (top row)
-            0x1C => Some('q'),
-            0x1E => Some('w'),
-            0x1F => Some('e'),
-            0x20 => Some('r'),
-            0x21 => Some('t'),
-            0x22 => Some('y'),
-            0x23 => Some('u'),
-            0x24 => Some('i'),
-            0x25 => Some('o'),
-            0x26 => Some('p'),
-            0x27 => Some('['),
-            0x28 => Some(']'),
-            
-            // Letters (middle row)
-            0x2A => Some('a'),
-            0x2B => Some('s'),
-            0x2C => Some('d'),
-            0x2D => Some('f'),
-            0x2E => Some('g'),
-            0x2F => Some('h'),
-            0x30 => Some('j'),
-            0x31 => Some('k'),
-            0x32 => Some('l'),
-            0x33 => Some(';'),
-            0x34 => Some('\''),
-            0x35 => Some('`'),
-            
-            // Letters (bottom row)
-            0x36 => Some('z'),
-            0x37 => Some('x'),
-            0x38 => Some('c'),
-            0x39 => Some('v'),
-            0x3A => Some('b'),
-            0x3B => Some('n'),
-            0x3C => Some('m'),
-            0x3D => Some(','),
-            0x3E => Some('.'),
-            0x3F => Some('/'),
-            
-            // Special keys
-            0x01 => Some('\x1B'), // ESC
-            0x1D => Some(' '),    // Space
-            0x19 => Some('\n'),   // Enter
-            0x29 => Some('\r'),   // Backspace
-            
-            // Arrow keys
-            0x4B => Some('w'),    // Up arrow
-            0x50 => Some('s'),    // Down arrow
-            0x4D => Some('d'),    // Right arrow
-            0x48 => Some('a'),    // Left arrow
-            
-            // Numpad
-            0x75 => Some('+'),    // Numpad +
-            0x72 => Some('-'),    // Numpad -
-            
-            _ => None,
-        }
-    } else {
-        None
-    }
-}
-
-/// Display the GPF stack browser (bottom half of screen: rows 12-24)
-unsafe fn gpf_browser_display() {
-    // Clear only bottom half (rows 12-24) - leave top half for timer display
-    vga_clear_rows(12, 25);
-    
-    // Compact header on row 12
-    vga_write_str(0, 12, b"*** GPF STACK BROWSER ***", VGA_ATTR_WHITE);
-    
-    // Fault info compact (rows 13-16)
-    vga_write_str(0, 13, b"EC:", VGA_ATTR_WHITE);
-    vga_write_hex32(3, 13, GPF_ERROR_CODE, VGA_ATTR_WHITE);
-    vga_write_str(12, 13, b"EIP:", VGA_ATTR_WHITE);
-    vga_write_hex32(16, 13, GPF_EIP, VGA_ATTR_WHITE);
-    vga_write_str(25, 13, b"CS:", VGA_ATTR_WHITE);
-    vga_write_hex16(28, 13, GPF_CS, VGA_ATTR_WHITE);
-    
-    vga_write_str(0, 14, b"EF:", VGA_ATTR_WHITE);
-    vga_write_hex32(3, 14, GPF_EFLAGS, VGA_ATTR_WHITE);
-    vga_write_str(12, 14, b"SS:", VGA_ATTR_WHITE);
-    vga_write_hex16(15, 14, GPF_SS, VGA_ATTR_WHITE);
-    vga_write_str(20, 14, b"ESP:", VGA_ATTR_WHITE);
-    vga_write_hex32(24, 14, GPF_ESP, VGA_ATTR_WHITE);
-    
-    // Stack browser info (rows 15-16)
-    vga_write_str(0, 15, b"Offset:", VGA_ATTR_WHITE);
-    vga_write_hex32(7, 15, GPF_STACK_OFFSET as u32, VGA_ATTR_GREEN);
-    let base_addr = GPF_ORIGINAL_ESP.wrapping_add(GPF_STACK_OFFSET as u32);
-    vga_write_str(20, 15, b"Base:", VGA_ATTR_WHITE);
-    vga_write_hex32(24, 15, base_addr, VGA_ATTR_GREEN);
-    
-    vga_write_str(0, 16, b"M=menu 1/2=INT 3/4=regs 5=stack 6=halt 7=info 8=val", VGA_ATTR_BLUE);
-    
-    // Stack dump - 8 rows of 32-bit values (4 values per row)
-    vga_write_str(0, 17, b"=== STACK DUMP (32-bit) ===", VGA_ATTR_BLUE);
-    
-    for row in 0..8 {
-        let addr = base_addr.wrapping_add((row * 4) as u32);
-        let y = 18 + row as usize;
-        
-        // Print address
-        vga_write_hex32(0, y, addr, VGA_ATTR_GREEN);
-        vga_write_str(8, y, b":", VGA_ATTR_WHITE);
-        
-        // Print 4 32-bit values per row
-        for col in 0..4 {
-            let val_addr = addr.wrapping_add((col * 4) as u32);
-            let val: u32;
-            core::arch::asm!("mov {}, [{}]", out(reg) val, in(reg) val_addr);
-            
-            let col_offset = 10 + (col * 10);
-            vga_write_hex32(col_offset, y, val, VGA_ATTR_WHITE);
-        }
-    }
-}
-
-/// Show GPF menu on top half of screen
-unsafe fn gpf_show_menu() {
-    // Clear top half and show menu
-    vga_clear_rows(0, 12);
-    
-    vga_write_str(0, 0, b"========== GPF MENU ==========", VGA_ATTR_BLUE);
-    vga_write_str(0, 2, b"1 - Disable Interrupts (CLI)", VGA_ATTR_WHITE);
-    vga_write_str(0, 3, b"2 - Enable Interrupts (STI)", VGA_ATTR_WHITE);
-    vga_write_str(0, 4, b"3 - Print Registers to VGA", VGA_ATTR_WHITE);
-    vga_write_str(0, 5, b"4 - Print Registers to Serial", VGA_ATTR_WHITE);
-    vga_write_str(0, 6, b"5 - Print Stack to Serial", VGA_ATTR_WHITE);
-    vga_write_str(0, 7, b"6 - Halt CPU", VGA_ATTR_WHITE);
-    vga_write_str(0, 8, b"7 - Print GPF Info to Serial", VGA_ATTR_WHITE);
-    vga_write_str(0, 9, b"8 - Print Validation Info to Serial", VGA_ATTR_WHITE);
-    vga_write_str(0, 10, b"", VGA_ATTR_WHITE);
-    vga_write_str(0, 10, b"Press M to return to menu", VGA_ATTR_GREEN);
-    vga_write_str(0, 11, b"Press any other key to continue", VGA_ATTR_GREEN);
-    
-    // Wait for key press
-    loop {
-        if poll_keyboard_key().is_some() {
-            break;
-        }
-        core::arch::asm!("pause");
-    }
-    
-    // Restore browser display
-    gpf_browser_display();
-}
-
-/// Print status message at row 11
-unsafe fn gpf_print_status(msg: &[u8], attr: u8) {
-    vga_write_str(0, 11, msg, attr);
-}
-
-/// Print all CPU registers to VGA display
-unsafe fn gpf_print_registers_vga() {
-    vga_clear_rows(0, 12);
-    
-    // Get registers using simpler approach
-    let (eax, ebx, ecx, edx): (u32, u32, u32, u32);
-    core::arch::asm!(
-        "mov {0}, eax",
-        "mov {1}, ebx", 
-        "mov {2}, ecx",
-        "mov {3}, edx",
-        out(reg) eax,
-        out(reg) ebx,
-        out(reg) ecx,
-        out(reg) edx
-    );
-    
-    let (esi, edi, ebp, esp): (u32, u32, u32, u32);
-    core::arch::asm!(
-        "mov {0}, esi",
-        "mov {1}, edi",
-        "mov {2}, ebp",
-        "mov {3}, esp",
-        out(reg) esi,
-        out(reg) edi,
-        out(reg) ebp,
-        out(reg) esp
-    );
-    
-    let eflags: u32;
-    core::arch::asm!(
-        "pushfd",
-        "pop {0}",
-        out(reg) eflags
-    );
-    
-    // EIP approximation - current function address
-    let eip: u32 = gpf_print_registers_vga as u32;
-    
-    vga_write_str(0, 0, b"=== CPU REGISTERS ===", VGA_ATTR_BLUE);
-    
-    vga_write_str(0, 2, b"EAX:", VGA_ATTR_WHITE);
-    vga_write_hex32(4, 2, eax, VGA_ATTR_GREEN);
-    vga_write_str(0, 3, b"EBX:", VGA_ATTR_WHITE);
-    vga_write_hex32(4, 3, ebx, VGA_ATTR_GREEN);
-    vga_write_str(0, 4, b"ECX:", VGA_ATTR_WHITE);
-    vga_write_hex32(4, 4, ecx, VGA_ATTR_GREEN);
-    vga_write_str(0, 5, b"EDX:", VGA_ATTR_WHITE);
-    vga_write_hex32(4, 5, edx, VGA_ATTR_GREEN);
-    
-    vga_write_str(0, 6, b"ESI:", VGA_ATTR_WHITE);
-    vga_write_hex32(4, 6, esi, VGA_ATTR_GREEN);
-    vga_write_str(0, 7, b"EDI:", VGA_ATTR_WHITE);
-    vga_write_hex32(4, 7, edi, VGA_ATTR_GREEN);
-    vga_write_str(0, 8, b"EBP:", VGA_ATTR_WHITE);
-    vga_write_hex32(4, 8, ebp, VGA_ATTR_GREEN);
-    vga_write_str(0, 9, b"EIP:", VGA_ATTR_WHITE);
-    vga_write_hex32(4, 9, eip, VGA_ATTR_GREEN);
-    
-    vga_write_str(0, 10, b"EFLAGS:", VGA_ATTR_WHITE);
-    vga_write_hex32(7, 10, eflags, VGA_ATTR_GREEN);
-    
-    vga_write_str(0, 11, b"Press M for menu", VGA_ATTR_BLUE);
-    
-    // Wait for key
-    loop {
-        if poll_keyboard_key().is_some() {
-            break;
-        }
-        core::arch::asm!("pause");
-    }
-    
-    gpf_browser_display();
-}
-
-/// Print all CPU registers to serial port
-/// Print GPF fault info to serial port (error code, CR2, EIP/CS, SS/ESP, EFLAGS)
-unsafe fn gpf_print_info_serial() {
-    let mut uart = match Uart16550::new_port(0x3F8) {
-        Ok(u) => u,
-        Err(_) => return,
-    };
-    uart.init(Config::default()).ok();
-    
-    uart.send_bytes_exact(b"\r\n=== GPF FAULT INFO ===\r\n");
-    
-    // Error Code
-    uart.send_bytes_exact(b"Error Code:");
-    let digits: [u8; 8] = [
-        to_hex_digit(((GPF_ERROR_CODE >> 28) & 0xF) as u8),
-        to_hex_digit(((GPF_ERROR_CODE >> 24) & 0xF) as u8),
-        to_hex_digit(((GPF_ERROR_CODE >> 20) & 0xF) as u8),
-        to_hex_digit(((GPF_ERROR_CODE >> 16) & 0xF) as u8),
-        to_hex_digit(((GPF_ERROR_CODE >> 12) & 0xF) as u8),
-        to_hex_digit(((GPF_ERROR_CODE >> 8) & 0xF) as u8),
-        to_hex_digit(((GPF_ERROR_CODE >> 4) & 0xF) as u8),
-        to_hex_digit((GPF_ERROR_CODE & 0xF) as u8),
-    ];
-    uart.send_bytes_exact(&digits);
-    uart.send_bytes_exact(b"\r\n");
-    
-    // CR2 (faulting linear address)
-    uart.send_bytes_exact(b"CR2:");
-    let digits: [u8; 8] = [
-        to_hex_digit(((GPF_CR2 >> 28) & 0xF) as u8),
-        to_hex_digit(((GPF_CR2 >> 24) & 0xF) as u8),
-        to_hex_digit(((GPF_CR2 >> 20) & 0xF) as u8),
-        to_hex_digit(((GPF_CR2 >> 16) & 0xF) as u8),
-        to_hex_digit(((GPF_CR2 >> 12) & 0xF) as u8),
-        to_hex_digit(((GPF_CR2 >> 8) & 0xF) as u8),
-        to_hex_digit(((GPF_CR2 >> 4) & 0xF) as u8),
-        to_hex_digit((GPF_CR2 & 0xF) as u8),
-    ];
-    uart.send_bytes_exact(&digits);
-    uart.send_bytes_exact(b"\r\n");
-    
-    // EIP
-    uart.send_bytes_exact(b"EIP:");
-    let digits: [u8; 8] = [
-        to_hex_digit(((GPF_EIP >> 28) & 0xF) as u8),
-        to_hex_digit(((GPF_EIP >> 24) & 0xF) as u8),
-        to_hex_digit(((GPF_EIP >> 20) & 0xF) as u8),
-        to_hex_digit(((GPF_EIP >> 16) & 0xF) as u8),
-        to_hex_digit(((GPF_EIP >> 12) & 0xF) as u8),
-        to_hex_digit(((GPF_EIP >> 8) & 0xF) as u8),
-        to_hex_digit(((GPF_EIP >> 4) & 0xF) as u8),
-        to_hex_digit((GPF_EIP & 0xF) as u8),
-    ];
-    uart.send_bytes_exact(&digits);
-    uart.send_bytes_exact(b"\r\n");
-    
-    // CS
-    uart.send_bytes_exact(b"CS:");
-    let digits: [u8; 4] = [
-        to_hex_digit(((GPF_CS >> 12) & 0xF) as u8),
-        to_hex_digit(((GPF_CS >> 8) & 0xF) as u8),
-        to_hex_digit(((GPF_CS >> 4) & 0xF) as u8),
-        to_hex_digit((GPF_CS & 0xF) as u8),
-    ];
-    uart.send_bytes_exact(&digits);
-    uart.send_bytes_exact(b"\r\n");
-    
-    // SS
-    uart.send_bytes_exact(b"SS:");
-    let digits: [u8; 4] = [
-        to_hex_digit(((GPF_SS >> 12) & 0xF) as u8),
-        to_hex_digit(((GPF_SS >> 8) & 0xF) as u8),
-        to_hex_digit(((GPF_SS >> 4) & 0xF) as u8),
-        to_hex_digit((GPF_SS & 0xF) as u8),
-    ];
-    uart.send_bytes_exact(&digits);
-    uart.send_bytes_exact(b"\r\n");
-    
-    // ESP
-    uart.send_bytes_exact(b"ESP:");
-    let digits: [u8; 8] = [
-        to_hex_digit(((GPF_ESP >> 28) & 0xF) as u8),
-        to_hex_digit(((GPF_ESP >> 24) & 0xF) as u8),
-        to_hex_digit(((GPF_ESP >> 20) & 0xF) as u8),
-        to_hex_digit(((GPF_ESP >> 16) & 0xF) as u8),
-        to_hex_digit(((GPF_ESP >> 12) & 0xF) as u8),
-        to_hex_digit(((GPF_ESP >> 8) & 0xF) as u8),
-        to_hex_digit(((GPF_ESP >> 4) & 0xF) as u8),
-        to_hex_digit((GPF_ESP & 0xF) as u8),
-    ];
-    uart.send_bytes_exact(&digits);
-    uart.send_bytes_exact(b"\r\n");
-    
-    // EFLAGS
-    uart.send_bytes_exact(b"EFLAGS:");
-    let digits: [u8; 8] = [
-        to_hex_digit(((GPF_EFLAGS >> 28) & 0xF) as u8),
-        to_hex_digit(((GPF_EFLAGS >> 24) & 0xF) as u8),
-        to_hex_digit(((GPF_EFLAGS >> 20) & 0xF) as u8),
-        to_hex_digit(((GPF_EFLAGS >> 16) & 0xF) as u8),
-        to_hex_digit(((GPF_EFLAGS >> 12) & 0xF) as u8),
-        to_hex_digit(((GPF_EFLAGS >> 8) & 0xF) as u8),
-        to_hex_digit(((GPF_EFLAGS >> 4) & 0xF) as u8),
-        to_hex_digit((GPF_EFLAGS & 0xF) as u8),
-    ];
-    uart.send_bytes_exact(&digits);
-    uart.send_bytes_exact(b"\r\n");
-    
-    // Show confirmation on VGA
-    gpf_print_status(b"GPF info sent to serial", VGA_ATTR_GREEN);
-}
-
-unsafe fn gpf_print_registers_serial() {
-    let mut uart = match Uart16550::new_port(0x3F8) {
-        Ok(u) => u,
-        Err(_) => return,
-    };
-    uart.init(Config::default()).ok();
-    
-    // Get registers in smaller batches
-    let (eax, ebx, ecx, edx): (u32, u32, u32, u32);
-    core::arch::asm!(
-        "mov {0}, eax",
-        "mov {1}, ebx",
-        "mov {2}, ecx",
-        "mov {3}, edx",
-        out(reg) eax,
-        out(reg) ebx,
-        out(reg) ecx,
-        out(reg) edx
-    );
-    
-    let (esi, edi, ebp, esp): (u32, u32, u32, u32);
-    core::arch::asm!(
-        "mov {0}, esi",
-        "mov {1}, edi",
-        "mov {2}, ebp",
-        "mov {3}, esp",
-        out(reg) esi,
-        out(reg) edi,
-        out(reg) ebp,
-        out(reg) esp
-    );
-    
-    let eflags: u32;
-    core::arch::asm!(
-        "pushfd",
-        "pop {0}",
-        out(reg) eflags
-    );
-    
-    uart.send_bytes_exact(b"\r\n=== CPU REGISTERS ===\r\n");
-    
-    // EAX
-    uart.send_bytes_exact(b"EAX:");
-    let digits: [u8; 8] = [
-        to_hex_digit(((eax >> 28) & 0xF) as u8),
-        to_hex_digit(((eax >> 24) & 0xF) as u8),
-        to_hex_digit(((eax >> 20) & 0xF) as u8),
-        to_hex_digit(((eax >> 16) & 0xF) as u8),
-        to_hex_digit(((eax >> 12) & 0xF) as u8),
-        to_hex_digit(((eax >> 8) & 0xF) as u8),
-        to_hex_digit(((eax >> 4) & 0xF) as u8),
-        to_hex_digit((eax & 0xF) as u8),
-    ];
-    uart.send_bytes_exact(&digits);
-    uart.send_bytes_exact(b"\r\n");
-    
-    // EBX
-    uart.send_bytes_exact(b"EBX:");
-    let digits: [u8; 8] = [
-        to_hex_digit(((ebx >> 28) & 0xF) as u8),
-        to_hex_digit(((ebx >> 24) & 0xF) as u8),
-        to_hex_digit(((ebx >> 20) & 0xF) as u8),
-        to_hex_digit(((ebx >> 16) & 0xF) as u8),
-        to_hex_digit(((ebx >> 12) & 0xF) as u8),
-        to_hex_digit(((ebx >> 8) & 0xF) as u8),
-        to_hex_digit(((ebx >> 4) & 0xF) as u8),
-        to_hex_digit((ebx & 0xF) as u8),
-    ];
-    uart.send_bytes_exact(&digits);
-    uart.send_bytes_exact(b"\r\n");
-    
-    // ECX
-    uart.send_bytes_exact(b"ECX:");
-    let digits: [u8; 8] = [
-        to_hex_digit(((ecx >> 28) & 0xF) as u8),
-        to_hex_digit(((ecx >> 24) & 0xF) as u8),
-        to_hex_digit(((ecx >> 20) & 0xF) as u8),
-        to_hex_digit(((ecx >> 16) & 0xF) as u8),
-        to_hex_digit(((ecx >> 12) & 0xF) as u8),
-        to_hex_digit(((ecx >> 8) & 0xF) as u8),
-        to_hex_digit(((ecx >> 4) & 0xF) as u8),
-        to_hex_digit((ecx & 0xF) as u8),
-    ];
-    uart.send_bytes_exact(&digits);
-    uart.send_bytes_exact(b"\r\n");
-    
-    // EDX
-    uart.send_bytes_exact(b"EDX:");
-    let digits: [u8; 8] = [
-        to_hex_digit(((edx >> 28) & 0xF) as u8),
-        to_hex_digit(((edx >> 24) & 0xF) as u8),
-        to_hex_digit(((edx >> 20) & 0xF) as u8),
-        to_hex_digit(((edx >> 16) & 0xF) as u8),
-        to_hex_digit(((edx >> 12) & 0xF) as u8),
-        to_hex_digit(((edx >> 8) & 0xF) as u8),
-        to_hex_digit(((edx >> 4) & 0xF) as u8),
-        to_hex_digit((edx & 0xF) as u8),
-    ];
-    uart.send_bytes_exact(&digits);
-    uart.send_bytes_exact(b"\r\n");
-    
-    // ESI
-    uart.send_bytes_exact(b"ESI:");
-    let digits: [u8; 8] = [
-        to_hex_digit(((esi >> 28) & 0xF) as u8),
-        to_hex_digit(((esi >> 24) & 0xF) as u8),
-        to_hex_digit(((esi >> 20) & 0xF) as u8),
-        to_hex_digit(((esi >> 16) & 0xF) as u8),
-        to_hex_digit(((esi >> 12) & 0xF) as u8),
-        to_hex_digit(((esi >> 8) & 0xF) as u8),
-        to_hex_digit(((esi >> 4) & 0xF) as u8),
-        to_hex_digit((esi & 0xF) as u8),
-    ];
-    uart.send_bytes_exact(&digits);
-    uart.send_bytes_exact(b"\r\n");
-    
-    // EDI
-    uart.send_bytes_exact(b"EDI:");
-    let digits: [u8; 8] = [
-        to_hex_digit(((edi >> 28) & 0xF) as u8),
-        to_hex_digit(((edi >> 24) & 0xF) as u8),
-        to_hex_digit(((edi >> 20) & 0xF) as u8),
-        to_hex_digit(((edi >> 16) & 0xF) as u8),
-        to_hex_digit(((edi >> 12) & 0xF) as u8),
-        to_hex_digit(((edi >> 8) & 0xF) as u8),
-        to_hex_digit(((edi >> 4) & 0xF) as u8),
-        to_hex_digit((edi & 0xF) as u8),
-    ];
-    uart.send_bytes_exact(&digits);
-    uart.send_bytes_exact(b"\r\n");
-    
-    // EBP
-    uart.send_bytes_exact(b"EBP:");
-    let digits: [u8; 8] = [
-        to_hex_digit(((ebp >> 28) & 0xF) as u8),
-        to_hex_digit(((ebp >> 24) & 0xF) as u8),
-        to_hex_digit(((ebp >> 20) & 0xF) as u8),
-        to_hex_digit(((ebp >> 16) & 0xF) as u8),
-        to_hex_digit(((ebp >> 12) & 0xF) as u8),
-        to_hex_digit(((ebp >> 8) & 0xF) as u8),
-        to_hex_digit(((ebp >> 4) & 0xF) as u8),
-        to_hex_digit((ebp & 0xF) as u8),
-    ];
-    uart.send_bytes_exact(&digits);
-    uart.send_bytes_exact(b"\r\n");
-    
-    // ESP
-    uart.send_bytes_exact(b"ESP:");
-    let digits: [u8; 8] = [
-        to_hex_digit(((esp >> 28) & 0xF) as u8),
-        to_hex_digit(((esp >> 24) & 0xF) as u8),
-        to_hex_digit(((esp >> 20) & 0xF) as u8),
-        to_hex_digit(((esp >> 16) & 0xF) as u8),
-        to_hex_digit(((esp >> 12) & 0xF) as u8),
-        to_hex_digit(((esp >> 8) & 0xF) as u8),
-        to_hex_digit(((esp >> 4) & 0xF) as u8),
-        to_hex_digit((esp & 0xF) as u8),
-    ];
-    uart.send_bytes_exact(&digits);
-    uart.send_bytes_exact(b"\r\n");
-    
-    // EFLAGS
-    uart.send_bytes_exact(b"EFLAGS:");
-    let digits: [u8; 8] = [
-        to_hex_digit(((eflags >> 28) & 0xF) as u8),
-        to_hex_digit(((eflags >> 24) & 0xF) as u8),
-        to_hex_digit(((eflags >> 20) & 0xF) as u8),
-        to_hex_digit(((eflags >> 16) & 0xF) as u8),
-        to_hex_digit(((eflags >> 12) & 0xF) as u8),
-        to_hex_digit(((eflags >> 8) & 0xF) as u8),
-        to_hex_digit(((eflags >> 4) & 0xF) as u8),
-        to_hex_digit((eflags & 0xF) as u8),
-    ];
-    uart.send_bytes_exact(&digits);
-    uart.send_bytes_exact(b"\r\n");
-    
-    // Show confirmation on VGA
-    gpf_print_status(b"Registers sent to serial", VGA_ATTR_GREEN);
-}
-
-/// Print stack dump to serial port
-unsafe fn gpf_print_stack_serial() {
-    let mut uart = match Uart16550::new_port(0x3F8) {
-        Ok(u) => u,
-        Err(_) => return,
-    };
-    uart.init(Config::default()).ok();
-    
-    uart.send_bytes_exact(b"\r\n=== STACK DUMP ===\r\n");
-    
-    let base_addr = GPF_ORIGINAL_ESP.wrapping_add(GPF_STACK_OFFSET as u32);
-    
-    for row in 0..8 {
-        let addr = base_addr.wrapping_add((row * 16) as u32);
-        
-        // Print address
-        uart.send_bytes_exact(b"ADDR:");
-        let digits: [u8; 8] = [
-            to_hex_digit(((addr >> 28) & 0xF) as u8),
-            to_hex_digit(((addr >> 24) & 0xF) as u8),
-            to_hex_digit(((addr >> 20) & 0xF) as u8),
-            to_hex_digit(((addr >> 16) & 0xF) as u8),
-            to_hex_digit(((addr >> 12) & 0xF) as u8),
-            to_hex_digit(((addr >> 8) & 0xF) as u8),
-            to_hex_digit(((addr >> 4) & 0xF) as u8),
-            to_hex_digit((addr & 0xF) as u8),
-        ];
-        uart.send_bytes_exact(&digits);
-        uart.send_bytes_exact(b"  ");
-        
-        // Print 4 32-bit values
-        for col in 0..4 {
-            let val_addr = addr.wrapping_add((col * 4) as u32);
-            let val: u32;
-            core::arch::asm!("mov {}, [{}]", out(reg) val, in(reg) val_addr);
-            
-            let digits: [u8; 8] = [
-                to_hex_digit(((val >> 28) & 0xF) as u8),
-                to_hex_digit(((val >> 24) & 0xF) as u8),
-                to_hex_digit(((val >> 20) & 0xF) as u8),
-                to_hex_digit(((val >> 16) & 0xF) as u8),
-                to_hex_digit(((val >> 12) & 0xF) as u8),
-                to_hex_digit(((val >> 8) & 0xF) as u8),
-                to_hex_digit(((val >> 4) & 0xF) as u8),
-                to_hex_digit((val & 0xF) as u8),
-            ];
-            uart.send_bytes_exact(&digits);
-            uart.send_bytes_exact(b" ");
-        }
-        uart.send_bytes_exact(b"\r\n");
-    }
-    
-    // Show confirmation on VGA
-    gpf_print_status(b"Stack dump sent to serial", VGA_ATTR_GREEN);
-}
-
-/// Print kernel validation info to serial port
-unsafe fn gpf_print_validation_serial() {
-    let mut uart = match Uart16550::new_port(0x3F8) {
-        Ok(u) => u,
-        Err(_) => return,
-    };
-    uart.init(Config::default()).ok();
-    
-    uart.send_bytes_exact(b"\r\n=== KERNEL VALIDATION INFO ===\r\n");
-    
-    // GDT validation
-    uart.send_bytes_exact(b"GDT:");
-    if GDT_VALID {
-        uart.send_bytes_exact(b" OK");
-    } else {
-        uart.send_bytes_exact(b" FAIL");
-    }
-    uart.send_bytes_exact(b" base=");
-    let digits: [u8; 8] = [
-        to_hex_digit(((GDT_BASE >> 28) & 0xF) as u8),
-        to_hex_digit(((GDT_BASE >> 24) & 0xF) as u8),
-        to_hex_digit(((GDT_BASE >> 20) & 0xF) as u8),
-        to_hex_digit(((GDT_BASE >> 16) & 0xF) as u8),
-        to_hex_digit(((GDT_BASE >> 12) & 0xF) as u8),
-        to_hex_digit(((GDT_BASE >> 8) & 0xF) as u8),
-        to_hex_digit(((GDT_BASE >> 4) & 0xF) as u8),
-        to_hex_digit((GDT_BASE & 0xF) as u8),
-    ];
-    uart.send_bytes_exact(&digits);
-    uart.send_bytes_exact(b" lim=");
-    let digits: [u8; 4] = [
-        to_hex_digit(((GDT_LIMIT >> 12) & 0xF) as u8),
-        to_hex_digit(((GDT_LIMIT >> 8) & 0xF) as u8),
-        to_hex_digit(((GDT_LIMIT >> 4) & 0xF) as u8),
-        to_hex_digit((GDT_LIMIT & 0xF) as u8),
-    ];
-    uart.send_bytes_exact(&digits);
-    uart.send_bytes_exact(b" (exp=002F)\r\n");
-    
-    // IDT validation
-    uart.send_bytes_exact(b"IDT:");
-    if IDT_VALID {
-        uart.send_bytes_exact(b" OK");
-    } else {
-        uart.send_bytes_exact(b" FAIL");
-    }
-    uart.send_bytes_exact(b" base=");
-    let digits: [u8; 8] = [
-        to_hex_digit(((IDT_BASE >> 28) & 0xF) as u8),
-        to_hex_digit(((IDT_BASE >> 24) & 0xF) as u8),
-        to_hex_digit(((IDT_BASE >> 20) & 0xF) as u8),
-        to_hex_digit(((IDT_BASE >> 16) & 0xF) as u8),
-        to_hex_digit(((IDT_BASE >> 12) & 0xF) as u8),
-        to_hex_digit(((IDT_BASE >> 8) & 0xF) as u8),
-        to_hex_digit(((IDT_BASE >> 4) & 0xF) as u8),
-        to_hex_digit((IDT_BASE & 0xF) as u8),
-    ];
-    uart.send_bytes_exact(&digits);
-    uart.send_bytes_exact(b" lim=");
-    let digits: [u8; 4] = [
-        to_hex_digit(((IDT_LIMIT >> 12) & 0xF) as u8),
-        to_hex_digit(((IDT_LIMIT >> 8) & 0xF) as u8),
-        to_hex_digit(((IDT_LIMIT >> 4) & 0xF) as u8),
-        to_hex_digit((IDT_LIMIT & 0xF) as u8),
-    ];
-    uart.send_bytes_exact(&digits);
-    uart.send_bytes_exact(b" (exp=017F)\r\n");
-    
-    // IDT CPL validation
-    uart.send_bytes_exact(b"IDT_CPL:");
-    if IDT_CPL_VALID {
-        uart.send_bytes_exact(b" OK 48 gates\r\n");
-    } else {
-        uart.send_bytes_exact(b" FAIL attrs=");
-        let hi = to_hex_digit((IDT_CPL_CONFIG >> 4) & 0xF);
-        let lo = to_hex_digit(IDT_CPL_CONFIG & 0xF);
-        uart.send_bytes_exact(&[hi, lo]);
-        uart.send_bytes_exact(b"\r\n");
-    }
-    
-    // TSS validation
-    uart.send_bytes_exact(b"TSS:");
-    if TSS_VALID {
-        uart.send_bytes_exact(b" OK");
-    } else {
-        uart.send_bytes_exact(b" NOT LOADED");
-    }
-    uart.send_bytes_exact(b" sel=");
-    let digits: [u8; 4] = [
-        to_hex_digit(((TSS_SELECTOR >> 12) & 0xF) as u8),
-        to_hex_digit(((TSS_SELECTOR >> 8) & 0xF) as u8),
-        to_hex_digit(((TSS_SELECTOR >> 4) & 0xF) as u8),
-        to_hex_digit((TSS_SELECTOR & 0xF) as u8),
-    ];
-    uart.send_bytes_exact(&digits);
-    if TSS_SELECTOR != 0 {
-        let ti = ((TSS_SELECTOR >> 2) & 1) as u8;
-        let rpl = (TSS_SELECTOR & 0x3) as u8;
-        let index = TSS_SELECTOR >> 3;
-        uart.send_bytes_exact(b" TI=");
-        uart.send_bytes_exact(&[b'0' + ti]);
-        uart.send_bytes_exact(b" RPL=");
-        uart.send_bytes_exact(&[b'0' + rpl]);
-        uart.send_bytes_exact(b" IDX=");
-        let digits: [u8; 4] = [
-            to_hex_digit(((index >> 12) & 0xF) as u8),
-            to_hex_digit(((index >> 8) & 0xF) as u8),
-            to_hex_digit(((index >> 4) & 0xF) as u8),
-            to_hex_digit((index & 0xF) as u8),
-        ];
-        uart.send_bytes_exact(&digits);
-    }
-    uart.send_bytes_exact(b"\r\n");
-    
-    // TSS CPL validation
-    uart.send_bytes_exact(b"TSS_CPL:");
-    if TSS_CPL_VALID {
-        uart.send_bytes_exact(b" OK ESP0/SS0 valid\r\n");
-    } else {
-        uart.send_bytes_exact(b" FAIL\r\n");
-    }
-    uart.send_bytes_exact(b" ESP0=");
-    let digits: [u8; 8] = [
-        to_hex_digit(((TSS_ESP0 >> 28) & 0xF) as u8),
-        to_hex_digit(((TSS_ESP0 >> 24) & 0xF) as u8),
-        to_hex_digit(((TSS_ESP0 >> 20) & 0xF) as u8),
-        to_hex_digit(((TSS_ESP0 >> 16) & 0xF) as u8),
-        to_hex_digit(((TSS_ESP0 >> 12) & 0xF) as u8),
-        to_hex_digit(((TSS_ESP0 >> 8) & 0xF) as u8),
-        to_hex_digit(((TSS_ESP0 >> 4) & 0xF) as u8),
-        to_hex_digit((TSS_ESP0 & 0xF) as u8),
-    ];
-    uart.send_bytes_exact(&digits);
-    uart.send_bytes_exact(b" SS0=");
-    let digits: [u8; 4] = [
-        to_hex_digit(((TSS_SS0 >> 12) & 0xF) as u8),
-        to_hex_digit(((TSS_SS0 >> 8) & 0xF) as u8),
-        to_hex_digit(((TSS_SS0 >> 4) & 0xF) as u8),
-        to_hex_digit((TSS_SS0 & 0xF) as u8),
-    ];
-    uart.send_bytes_exact(&digits);
-    if TSS_SS0 != 0x10 {
-        uart.send_bytes_exact(b" (exp=10)");
-    }
-    uart.send_bytes_exact(b"\r\n");
-    
-    // Ring 3 SS validation
-    uart.send_bytes_exact(b"R3_SS:");
-    if RING3_SS_VALID {
-        uart.send_bytes_exact(b" OK");
-    } else {
-        uart.send_bytes_exact(b" FAIL");
-    }
-    uart.send_bytes_exact(b" sel=");
-    let digits: [u8; 4] = [
-        to_hex_digit(((RING3_SS_SELECTOR >> 12) & 0xF) as u8),
-        to_hex_digit(((RING3_SS_SELECTOR >> 8) & 0xF) as u8),
-        to_hex_digit(((RING3_SS_SELECTOR >> 4) & 0xF) as u8),
-        to_hex_digit((RING3_SS_SELECTOR & 0xF) as u8),
-    ];
-    uart.send_bytes_exact(&digits);
-    uart.send_bytes_exact(b" base=");
-    let digits: [u8; 8] = [
-        to_hex_digit(((RING3_SS_BASE >> 28) & 0xF) as u8),
-        to_hex_digit(((RING3_SS_BASE >> 24) & 0xF) as u8),
-        to_hex_digit(((RING3_SS_BASE >> 20) & 0xF) as u8),
-        to_hex_digit(((RING3_SS_BASE >> 16) & 0xF) as u8),
-        to_hex_digit(((RING3_SS_BASE >> 12) & 0xF) as u8),
-        to_hex_digit(((RING3_SS_BASE >> 8) & 0xF) as u8),
-        to_hex_digit(((RING3_SS_BASE >> 4) & 0xF) as u8),
-        to_hex_digit((RING3_SS_BASE & 0xF) as u8),
-    ];
-    uart.send_bytes_exact(&digits);
-    uart.send_bytes_exact(b" lim=");
-    let digits: [u8; 8] = [
-        to_hex_digit(((RING3_SS_LIMIT >> 28) & 0xF) as u8),
-        to_hex_digit(((RING3_SS_LIMIT >> 24) & 0xF) as u8),
-        to_hex_digit(((RING3_SS_LIMIT >> 20) & 0xF) as u8),
-        to_hex_digit(((RING3_SS_LIMIT >> 16) & 0xF) as u8),
-        to_hex_digit(((RING3_SS_LIMIT >> 12) & 0xF) as u8),
-        to_hex_digit(((RING3_SS_LIMIT >> 8) & 0xF) as u8),
-        to_hex_digit(((RING3_SS_LIMIT >> 4) & 0xF) as u8),
-        to_hex_digit((RING3_SS_LIMIT & 0xF) as u8),
-    ];
-    uart.send_bytes_exact(&digits);
-    if !RING3_SS_VALID {
-        uart.send_bytes_exact(b" acc=");
-        let hi = to_hex_digit((RING3_SS_ACCESS >> 4) & 0xF);
-        let lo = to_hex_digit(RING3_SS_ACCESS & 0xF);
-        uart.send_bytes_exact(&[hi, lo]);
-    }
-    uart.send_bytes_exact(b"\r\n");
-    
-    // Ring 3 ESP validation
-    uart.send_bytes_exact(b"R3_ESP:");
-    if RING3_ESP_VALID {
-        uart.send_bytes_exact(b" OK\r\n");
-    } else {
-        uart.send_bytes_exact(b" FAIL\r\n");
-    }
-    uart.send_bytes_exact(b" esp=");
-    let digits: [u8; 8] = [
-        to_hex_digit(((RING3_ESP >> 28) & 0xF) as u8),
-        to_hex_digit(((RING3_ESP >> 24) & 0xF) as u8),
-        to_hex_digit(((RING3_ESP >> 20) & 0xF) as u8),
-        to_hex_digit(((RING3_ESP >> 16) & 0xF) as u8),
-        to_hex_digit(((RING3_ESP >> 12) & 0xF) as u8),
-        to_hex_digit(((RING3_ESP >> 8) & 0xF) as u8),
-        to_hex_digit(((RING3_ESP >> 4) & 0xF) as u8),
-        to_hex_digit((RING3_ESP & 0xF) as u8),
-    ];
-    uart.send_bytes_exact(&digits);
-    uart.send_bytes_exact(b"\r\n");
-    
-    // Show confirmation on VGA
-    gpf_print_status(b"Validation info sent to serial", VGA_ATTR_GREEN);
+    // Enter REPL for interactive debugging
+    // GPF state is already stored in statics for REPL commands to access
+    repl::run_repl();
 }
 
 #[no_mangle]
@@ -1931,9 +1214,13 @@ pub extern "C" fn rust_kernel_irq(irq_number: u32) {
             }
         }
         1 => {
-            let mut uart = unsafe { Uart16550::new_port(0x3F8).unwrap() };
-            uart.init(Config::default()).ok();
-            uart.send_bytes_exact(b"Hello from the Rust keyboard IRQ\r\n");
+            // Keyboard IRQ - must read scancode from port 0x60 to acknowledge
+            // This clears the keyboard controller's output buffer
+            // The REPL will poll for input separately
+            let _scancode: u8;
+            unsafe {
+                core::arch::asm!("in al, 0x60", out("al") _scancode);
+            }
         }
         _ => return,
     }

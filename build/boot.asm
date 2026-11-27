@@ -13,6 +13,7 @@ extern rust_kernel_entry
 extern rust_kernel_irq
 extern validate_ring3_stack
 extern rust_gpf_handler
+extern rust_debug_handler
 extern rust_display_hardware_status
 
 %define VGA_ATTR       0x0F
@@ -21,6 +22,7 @@ extern rust_display_hardware_status
 %define IDT_ENTRIES    48
 %define VGA_MEMORY     0xB8000
 %define TSS_SELECTOR   0x28
+%define TSS_DF_SELECTOR 0x30
 
 ; Multiboot memory map types
 %define MEM_MAP_AVAILABLE 0x1
@@ -591,25 +593,105 @@ _start:
 setup_gdt:
     cli
 
-    ; Initialize TSS with stack pointers (Intel Manual Vol 3A, Table 3-8)
-    ; Only ESP0/SS0 needed - we use ring 0 (kernel) and ring 3 (user) only
-    mov dword [tss + 4], ring0_stack_top  ; ESP0 (offset 4) - Ring 0 stack for interrupts
-    mov word [tss + 8], KERNEL_DS         ; SS0 (offset 8) - Ring 0 data selector
-    ; ESP1/SS1 and ESP2/SS2 not used (we don't have ring 1 or 2)
-    mov word [tss + 102], 104             ; I/O map base (offset 102)
+    ; ============================================================
+    ; MAIN TSS
+    ; ============================================================
 
-    ; Initialize TSS descriptor in GDT at offset 40 (selector 0x28)
-    ; Format: byte 0-1=limit, 2-4=base[0:23], 5=access, 6=flags[0:3]|base[24:27], 7=base[28:31]
-    mov word [gdt_table + 40], 0x0067    ; Limit = 103 (104 bytes - 1)
-    
-    mov eax, tss                          ; TSS base address
-    mov word [gdt_table + 42], ax        ; Base[0:15] at bytes 2-3
-    shr eax, 16                           ; Move base[16:31] to low 16 bits
-    mov [gdt_table + 44], al              ; Base[16:23] at byte 4
-    mov [gdt_table + 46], ah              ; Base[24:31] at byte 6
-    
-    mov byte [gdt_table + 45], 0x89      ; Access byte at byte 5: P=1, DPL=00, S=0, type=1001 (available TSS)
+    ; Ring-0 stack used when entering the kernel from ring 3.
+    mov dword [tss + 4], ring0_stack_top
+    mov word  [tss + 8], KERNEL_DS
 
+    ; Ring-1 stack (ESP1, SS1) - same as ring 0 for simplicity
+    mov dword [tss + 12], ring0_stack_top
+    mov word  [tss + 16], KERNEL_DS
+
+    ; Ring-2 stack (ESP2, SS2) - same as ring 0 for simplicity
+    mov dword [tss + 20], ring0_stack_top
+    mov word  [tss + 24], KERNEL_DS
+
+    ; CR3 (page directory) - 0 since paging is disabled
+    mov dword [tss + 28], 0
+
+    ; EIP - kernel entry point
+    mov dword [tss + 32], rust_kernel_entry
+
+    ; EFLAGS - reserved bit 1 set
+    mov dword [tss + 36], 0x2
+
+    ; General purpose registers - initialize to 0
+    mov dword [tss + 40], 0   ; EAX
+    mov dword [tss + 44], 0   ; ECX
+    mov dword [tss + 48], 0   ; EDX
+    mov dword [tss + 52], 0   ; EBX
+    mov dword [tss + 56], 0   ; ESP (task switch uses this)
+    mov dword [tss + 60], 0   ; EBP
+    mov dword [tss + 64], 0   ; ESI
+    mov dword [tss + 68], 0   ; EDI
+
+    ; Segment registers (ES, CS, SS, DS, FS, GS)
+    mov word [tss + 72], KERNEL_DS
+    mov word [tss + 76], KERNEL_CS
+    mov word [tss + 80], KERNEL_DS
+    mov word [tss + 84], KERNEL_DS
+    mov word [tss + 88], KERNEL_DS
+    mov word [tss + 92], KERNEL_DS
+
+    ; No LDT
+    mov word [tss + 96], 0
+
+    ; I/O bitmap starts beyond the TSS limit (no bitmap).
+    mov word [tss + 102], 104
+
+    ; Main TSS descriptor: GDT offset 40, selector 0x28.
+    mov word [gdt_table + 40], 0x0067
+
+    mov eax, tss
+    mov word [gdt_table + 42], ax
+    shr eax, 16
+    mov [gdt_table + 44], al
+    mov byte [gdt_table + 45], 0x89
+    mov [gdt_table + 46], ah
+
+
+    ; ============================================================
+    ; DOUBLE-FAULT TSS
+    ; ============================================================
+
+    ; CR3: paging disabled.
+    mov dword [tss_double_fault + 28], 0
+
+    ; Initial instruction pointer.
+    mov dword [tss_double_fault + 32], idt_handler_8
+
+    ; Initial EFLAGS: reserved bit 1 set, IF clear.
+    mov dword [tss_double_fault + 36], 0x2
+
+    ; Dedicated double-fault stack.
+    mov dword [tss_double_fault + 56], df_stack_top
+
+    ; Segment registers.
+    mov word [tss_double_fault + 72], KERNEL_DS
+    mov word [tss_double_fault + 76], KERNEL_CS
+    mov word [tss_double_fault + 80], KERNEL_DS
+    mov word [tss_double_fault + 84], KERNEL_DS
+    mov word [tss_double_fault + 88], KERNEL_DS
+    mov word [tss_double_fault + 92], KERNEL_DS
+
+    ; No LDT.
+    mov word [tss_double_fault + 96], 0
+
+    ; No I/O bitmap.
+    mov word [tss_double_fault + 102], 104
+
+    ; Double-fault TSS descriptor: GDT offset 48, selector 0x30.
+    mov word [gdt_table + 48], 0x0067
+
+    mov eax, tss_double_fault
+    mov word [gdt_table + 50], ax
+    shr eax, 16
+    mov [gdt_table + 52], al
+    mov byte [gdt_table + 53], 0x89
+    mov [gdt_table + 54], ah
     mov word [gdt_buffer], gdt_end - gdt_table - 1
     mov dword [gdt_buffer + 2], gdt_table
 
@@ -626,11 +708,80 @@ setup_gdt:
     mov gs, ax
     mov ss, ax
 
-    ; Load TSS
+    ; Load main TSS
     mov ax, TSS_SELECTOR
     ltr ax
 
     ret
+
+; ------------------------------------------------------------
+; Special IDT handler for int 0x1 (debug exception) - calls Rust debug screen
+; ------------------------------------------------------------
+
+idt_handler_1:
+    cli
+    cld
+
+    ; Priority 2: Reload kernel data segments before calling Rust handler
+    ; Exception may occur from ring 3 with invalid DS/ES
+    ; Rust code expects kernel data segment (0x10) for proper memory access
+    mov ax, 0x10
+    mov ds, ax
+    mov es, ax
+
+    ; Preserve original CPU exception-frame ESP
+    mov esi, esp
+
+    ; Determine the interrupted privilege level from CS.RPL
+    test byte [esi + 8], 3
+    jnz .debug_from_ring3
+
+.debug_from_ring0:
+    ; Same-privilege exception frame (no error code pushed for debug):
+    ; [0]  EIP
+    ; [4]  CS
+    ; [8]  EFLAGS
+    ;
+    ; No previous ESP or SS was pushed by the CPU.
+
+    push dword esi           ; original_esp
+    push dword [esi + 0]     ; eip
+    push dword [esi + 4]     ; cs
+    push dword [esi + 8]     ; eflags
+    push dword 0             ; esp (not pushed by CPU)
+    push dword 0             ; ss (not pushed by CPU)
+    push dword 0             ; error_code (debug has no error code)
+
+    call rust_debug_handler
+    add esp, 28
+
+    ; Restore original exception-frame ESP
+    mov esp, esi
+    iretd
+
+.debug_from_ring3:
+    ; Privilege-transition exception frame (no error code for debug):
+    ; [0]  EIP
+    ; [4]  CS
+    ; [8]  EFLAGS
+    ; [12] Previous ESP
+    ; [16] Previous SS
+
+    push dword esi           ; original_esp
+    push dword [esi + 0]     ; eip
+    push dword [esi + 4]     ; cs
+    push dword [esi + 8]     ; eflags
+    push dword [esi + 12]    ; esp
+    push dword [esi + 16]    ; ss
+    push dword 0             ; error_code (debug has no error code)
+
+    call rust_debug_handler
+    add esp, 28
+
+    ; Restore original exception-frame ESP
+    mov esp, esi
+    iretd
+
 
 ; ------------------------------------------------------------
 ; Special IDT handler for int 0x3 (breakpoint) - wait for keypress
@@ -640,6 +791,13 @@ idt_handler_3:
     pushad
     cli
     cld
+
+    ; Priority 2: Reload kernel data segments before accessing memory
+    ; Exception may occur from ring 3 with invalid DS/ES
+    ; VGA access requires kernel data segment (0x10)
+    mov ax, 0x10
+    mov ds, ax
+    mov es, ax
 
     ; Wait for PS/2 keyboard output buffer to be full
 .wait_for_key:
@@ -760,14 +918,28 @@ idt_handler_%1:
 
 ; Generate handlers for vectors 0-31
 IDT_HANDLER 0
-IDT_HANDLER 1
+; IDT_HANDLER 1 - custom debug handler above
 IDT_HANDLER 2
 ; IDT_HANDLER 3 - custom handler above
 IDT_HANDLER 4
 IDT_HANDLER 5
 IDT_HANDLER 6
 IDT_HANDLER 7
-IDT_HANDLER 8
+; Double fault handler - assembly only, no stack usage
+; Writes 'D' in red to top-left of VGA and halts
+idt_handler_8:
+    ; Write 'D' (0x44) with red attribute (0x04) to VGA at (0,0)
+    ; VGA memory at 0xB8000, each character is 2 bytes (char, attr)
+    mov ax, 0xB800
+    mov es, ax
+    mov word [es:0x0000], 0x0444    ; 'D' with red attribute
+    
+    ; Halt system - infinite loop
+    cli
+.df_halt:
+    hlt
+    jmp .df_halt
+
 IDT_HANDLER 9
 IDT_HANDLER 10
 IDT_HANDLER 11
@@ -777,36 +949,68 @@ idt_handler_13:
     cli
     cld
 
-    mov esi, esp             ; Preserve original exception-frame ESP
+    ; Priority 2: Reload kernel data segments before calling Rust handler
+    ; Exception may occur from ring 3 with invalid DS/ES
+    ; Rust code expects kernel data segment (0x10) for proper memory access
+    mov ax, 0x10
+    mov ds, ax
+    mov es, ax
 
-    ; CPU frame (exception occurs in ring 0, no privilege transition):
-    ; [esi +  0] = Error code
-    ; [esi +  4] = EIP (faulting)
-    ; [esi +  8] = CS
-    ; [esi + 12] = EFLAGS
+    ; Preserve original CPU exception-frame ESP.
+    mov esi, esp
+
+    ; Determine the interrupted privilege level from CS.RPL.
+    test byte [esi + 8], 3
+    jnz .from_ring3
+
+.from_ring0:
+    ; Same-privilege exception frame:
+    ; [0]  error code
+    ; [4]  EIP
+    ; [8]  CS
+    ; [12] EFLAGS
     ;
-    ; Note: If exception occurs during ring 3 -> ring 0 transition,
-    ; CPU additionally pushes [esi+16]=ESP and [esi+20]=SS
+    ; No previous ESP or SS was pushed by the CPU.
 
-    ; Push CDECL arguments right-to-left (all dword for consistent u32 sizing)
-    ; For ring 0 exceptions, ss/esp are 0 (no user context pushed)
-    ; Params: error_code, ss, esp, eflags, cs, eip, original_esp
+    push dword esi
+    push dword [esi + 4]
+    push dword [esi + 8]
+    push dword [esi + 12]
+    push dword 0
+    push dword 0
+    push dword [esi]
 
-    push dword esi           ; original_esp (7th param, pushed first) - the exception frame ESP
-    push dword [esi + 4]     ; eip (6th param)
-    push dword [esi + 8]     ; cs (5th param)
-    push dword [esi + 12]    ; eflags (4th param)
-    push dword 0             ; esp (3rd param - 0 for ring 0 exception)
-    push dword 0             ; ss (2nd param - 0 for ring 0 exception)
-    push dword [esi]         ; error_code (1st param, pushed last)
-
-    ; Call Rust GPF handler (never returns)
     call rust_gpf_handler
+    add esp, 28
 
-    ; Should never reach here, but clean up and halt
-.halt:
-    hlt
-    jmp .halt
+    ; Restore original exception-frame ESP.
+    mov esp, esi
+    iretd
+
+.from_ring3:
+    ; Privilege-transition exception frame:
+    ; [0]  error code
+    ; [4]  EIP
+    ; [8]  CS
+    ; [12] EFLAGS
+    ; [16] Previous ESP
+    ; [20] Previous SS
+
+    push dword esi
+    push dword [esi + 4]
+    push dword [esi + 8]
+    push dword [esi + 12]
+    push dword [esi + 16]
+    push dword [esi + 20]
+    push dword [esi]
+
+    call rust_gpf_handler
+    add esp, 28
+
+    ; Restore original exception-frame ESP.
+    mov esp, esi
+    iretd
+    
 IDT_HANDLER 14
 IDT_HANDLER 15
 IDT_HANDLER 16
@@ -923,10 +1127,25 @@ IRQ_HANDLER 47, 15  ; ATA
     stosw
     mov al, 0
     stosb
-    mov al, 0x8E
+    mov al, 0x8e
     stosb
     mov eax, idt_handler_%1
     shr eax, 16
+    stosw
+%endmacro
+
+%macro IDT_TASK_GATE 2
+    ; Task gate: points to TSS selector instead of handler address
+    ; %1 = TSS selector, %2 = reserved (must be 0)
+    mov ax, %1
+    stosw
+    mov ax, KERNEL_CS
+    stosw
+    mov al, 0
+    stosb
+    mov al, 0x85
+    stosb
+    mov ax, 0
     stosw
 %endmacro
 
@@ -942,7 +1161,7 @@ setup_idt:
     IDT_GATE 5
     IDT_GATE 6
     IDT_GATE 7
-    IDT_GATE 8
+    IDT_GATE 8  ; Vector 8: Double fault - assembly only, writes to VGA and halts
     IDT_GATE 9
     IDT_GATE 10
     IDT_GATE 11
@@ -1070,11 +1289,22 @@ kernel:
 
     ; Launch ring 3 task by building iretd frame on kernel stack
     ; This properly transitions from ring 0 to ring 3
+    ;
+    ; Priority 1: Load data segment registers before IRETD to prevent null segments in ring 3
+    ; When transitioning to ring 3, DS/ES/FS/GS are NOT automatically reloaded by CPU
+    ; They retain their ring 0 selectors, which would cause GPF when accessed from ring 3
+    ; We preload them with ring 3 data selector (0x23 = 0x20 | RPL 3) in the iretd frame
+    ;
+    ; Build iretd frame with segment registers
+    ; The CPU will load these segments when returning to ring 3
     push dword 0x23              ; User SS (0x20 | RPL 3)
     push dword ring3_stack_top   ; User ESP
     pushfd                       ; Push current EFLAGS
     pop eax
-    or eax, 0x202                ; Ensure IF is set
+    ; Priority 4: Disable interrupts initially to isolate privilege transition
+    ; Comment out IF flag to prevent timer interrupts during initial ring 3 test
+    ; or eax, 0x202                ; Ensure IF is set (DISABLED FOR TESTING)
+    or eax, 0x100                ; Set TF (trap flag) - single-step to trigger debug exception
     push eax                     ; EFLAGS
     push dword 0x1B              ; User CS (0x18 | RPL 3)
     push dword ring3_task        ; User EIP
@@ -1083,6 +1313,17 @@ kernel:
 ; Ring 3 task - runs in user mode, increments counter
 ring3_task:
     ; This code runs in ring 3 (user mode)
+    ;
+    ; Priority 1: Load data segment registers with ring 3 data selector
+    ; When transitioning to ring 3 via IRETD, DS/ES/FS/GS retain their ring 0 values
+    ; This causes GPF when trying to access memory from ring 3
+    ; We must explicitly load them with ring 3 data selector (0x23 = 0x20 | RPL 3)
+    mov ax, 0x23
+    mov ds, ax
+    mov es, ax
+    mov fs, ax
+    mov gs, ax
+    
     ; Increment the shared counter
     inc dword [ring3_task_counter]
     ; Small delay to prevent counter overflow
@@ -1136,6 +1377,9 @@ gdt_table:
     ; 0x28: TSS descriptor - will be filled in at runtime
     dd 0x00000000          ; TSS low 32 bits (limit + base[0:23])
     dd 0x00000000          ; TSS high 32 bits (access + flags + base[24:31])
+    ; 0x30: Double fault TSS descriptor - will be filled in at runtime
+    dd 0x00000000          ; TSS-DF low 32 bits (limit + base[0:23])
+    dd 0x00000000          ; TSS-DF high 32 bits (access + flags + base[24:31])
 gdt_end:
 
 ; ------------------------------------------------------------
@@ -1172,6 +1416,12 @@ ring3_stack_bottom:
     resb 8192
 ring3_stack_top:
 
+; Double fault handler stack (4KB)
+; Used when double fault task gate triggers task switch
+df_stack_bottom:
+    resb 4096
+df_stack_top:
+
 ; Ring 3 task counter - shared between ring 0 and ring 3
 ring3_task_counter:
     resd 1
@@ -1202,3 +1452,8 @@ idt_table_end:
 tss:
     resb 104          ; TSS raw data (initialized at runtime)
 tss_end:
+
+; Double fault TSS structure - separate TSS for task gate
+tss_double_fault:
+    resb 104          ; TSS-DF raw data (initialized at runtime)
+tss_double_fault_end:

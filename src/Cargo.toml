@@ -7,11 +7,14 @@ edition = "2021"
 crate-type = ["staticlib"]
 path = "kernel.rs"
 
-[dependencies]
-uart_16550 = { version = "0.8", default-features = false }
-pc-keyboard = { version = "0.9", default-features = false }
-spin = { version = "0.9", default-features = false, features = ["spin_mutex", "lazy"] }
+[profile.dev]
+panic = "abort"
 
 [profile.release]
+panic = "abort"
 debug = true
+
+[dependencies]
+pc-keyboard = { version = "0.9", default-features = false }
+spin = { version = "0.9", default-features = false, features = ["spin_mutex", "lazy"] }
 
