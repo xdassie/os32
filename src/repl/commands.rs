@@ -1,25 +1,44 @@
 // REPL command implementations (VGA-only)
-use super::helpers::*;
+use crate::monitor::MonitorState;
+use crate::vga::*;
+
+/// REPL monitor state
+static mut REPL_MONITOR: Option<MonitorState> = None;
+
+/// Initialize REPL monitor state
+pub unsafe fn init_repl_monitor(col: u8, row: u8) {
+    REPL_MONITOR = Some(MonitorState::new(col, row));
+}
 
 /// Write a string to VGA REPL output
 unsafe fn repl_write(s: &[u8]) {
     super::main_loop::vga_write_at_cursor(s);
 }
 
-/// Write a 32-bit hex value to VGA REPL output
+/// Write a 32-bit hex value to VGA REPL output using monitor state
 unsafe fn repl_write_hex32(val: u32) {
-    let col = super::main_loop::REPL_COL;
-    let row = super::main_loop::REPL_ROW;
-    vga_write_hex32(col, row, val, 0x0F);
-    super::main_loop::REPL_COL += 8;
+    if let Some(ref mut monitor) = REPL_MONITOR {
+        monitor.write_hex32(val);
+        super::main_loop::REPL_COL = monitor.col as usize;
+    } else {
+        let col = super::main_loop::REPL_COL;
+        let row = super::main_loop::REPL_ROW;
+        vga_write_hex32(col, row, val, 0x0F);
+        super::main_loop::REPL_COL += 8;
+    }
 }
 
-/// Write a 16-bit hex value to VGA REPL output
+/// Write a 16-bit hex value to VGA REPL output using monitor state
 unsafe fn repl_write_hex16(val: u16) {
-    let col = super::main_loop::REPL_COL;
-    let row = super::main_loop::REPL_ROW;
-    vga_write_hex16(col, row, val, 0x0F);
-    super::main_loop::REPL_COL += 4;
+    if let Some(ref mut monitor) = REPL_MONITOR {
+        monitor.write_hex16(val);
+        super::main_loop::REPL_COL = monitor.col as usize;
+    } else {
+        let col = super::main_loop::REPL_COL;
+        let row = super::main_loop::REPL_ROW;
+        vga_write_hex16(col, row, val, 0x0F);
+        super::main_loop::REPL_COL += 4;
+    }
 }
 
 /// Command: regs - Display all CPU registers
@@ -129,96 +148,6 @@ pub fn cmd_regs() {
     }
 }
 
-/// Command: dump <addr> <count> - Dump memory as hex
-pub fn cmd_dump(args: &[&str]) {
-    if args.len() < 2 {
-        unsafe {
-            repl_write(b"Usage: dump <addr> <count>\r\n");
-        }
-        return;
-    }
-
-    let addr = match parse_hex(args[0]) {
-        Some(a) => a,
-        None => {
-            unsafe {
-                repl_write(b"Invalid address\r\n");
-            }
-            return;
-        }
-    };
-
-    let count = match args[1].parse::<usize>() {
-        Ok(c) => c.min(256),
-        Err(_) => {
-            unsafe {
-                repl_write(b"Invalid count\r\n");
-            }
-            return;
-        }
-    };
-
-    unsafe {
-        repl_write(b"Dump at 0x");
-        repl_write_hex32(addr);
-        repl_write(b" (");
-        let mut buf = [0u8; 10];
-        let len = u32_to_dec(count as u32, &mut buf);
-        repl_write(&buf[..len]);
-        repl_write(b" bytes):\r\n");
-
-        let data = addr as *const u8;
-        for i in 0..count {
-            if i % 16 == 0 {
-                repl_write(b"\r\n0x");
-                repl_write_hex32(addr + i as u32);
-                repl_write(b":");
-            }
-            repl_write(b" ");
-            let col = super::main_loop::REPL_COL;
-            let row = super::main_loop::REPL_ROW;
-            let byte = *data.add(i);
-            vga_write_hex8(col, row, byte, 0x0F);
-            super::main_loop::REPL_COL += 2;
-        }
-        repl_write(b"\r\n");
-    }
-}
-
-/// Command: stack [count] - Dump stack at ESP
-pub fn cmd_stack(args: &[&str]) {
-    let count = if args.len() > 0 {
-        match args[0].parse::<usize>() {
-            Ok(c) => c.min(64),
-            Err(_) => 16,
-        }
-    } else {
-        16
-    };
-
-    unsafe {
-        // Get ESP
-        let esp: u32;
-        core::arch::asm!("mov {0:e}, esp", out(reg) esp);
-
-        repl_write(b"Stack at ESP=0x");
-        repl_write_hex32(esp);
-        repl_write(b"\r\n");
-
-        let stack = esp as *const u32;
-        for i in 0..count {
-            if i % 4 == 0 {
-                repl_write(b"\r\n");
-            }
-            repl_write(b"  [");
-            let val = *stack.add(i);
-            repl_write(b"]");
-            repl_write(b"=0x");
-            repl_write_hex32(val);
-        }
-        repl_write(b"\r\n");
-    }
-}
 
 /// Command: map - Show memory map
 pub fn cmd_map(_args: &[&str]) {
@@ -244,191 +173,6 @@ pub fn cmd_gdt(_args: &[&str]) {
     }
 }
 
-/// Command: idt - Show IDT info (basic)
-pub fn cmd_idt(_args: &[&str]) {
-    unsafe {
-        repl_write(b"\r\n=== IDT INFO ===\r\n");
-        repl_write(b"Base: 0x");
-        repl_write_hex32(crate::IDT_BASE);
-        repl_write(b" Limit: 0x");
-        repl_write_hex16(crate::IDT_LIMIT);
-        repl_write(b"\r\n");
-        
-        // Calculate number of entries
-        let num_entries = (crate::IDT_LIMIT as usize + 1) / 8;
-        repl_write(b"Entries: ");
-        let mut buf = [0u8; 10];
-        let len = u32_to_dec(num_entries as u32, &mut buf);
-        repl_write(&buf[..len]);
-        repl_write(b"\r\n");
-    }
-}
-
-/// Command: idtdump - Dump full IDT with gate details
-/// Usage: idtdump [start_vector] [end_vector] (hex with optional 0x prefix)
-pub fn cmd_idtdump(args: &[&str]) {
-    unsafe {
-        repl_write(b"\r\n=== IDT DUMP ===\r\n");
-        repl_write(b"Base: 0x");
-        repl_write_hex32(crate::IDT_BASE);
-        repl_write(b" Limit: 0x");
-        repl_write_hex16(crate::IDT_LIMIT);
-        repl_write(b"\r\n");
-        
-        if crate::IDT_BASE == 0 {
-            repl_write(b"Error: IDT not loaded\r\n");
-            return;
-        }
-        
-        let num_entries = (crate::IDT_LIMIT as usize + 1) / 8;
-        let idt_ptr = crate::IDT_BASE as *const u8;
-        
-        // Optional: filter by vector number if argument provided (hex with optional 0x prefix)
-        let start_vec = if args.len() > 0 {
-            let arg = args[0];
-            let val: usize = if arg.starts_with("0x") || arg.starts_with("0X") {
-                u32::from_str_radix(&arg[2..], 16).unwrap_or(0) as usize
-            } else {
-                u32::from_str_radix(arg, 16).unwrap_or(0) as usize
-            };
-            if val >= num_entries {
-                repl_write(b"Invalid vector number\r\n");
-                return;
-            }
-            val
-        } else {
-            0
-        };
-        
-        let end_vec = if args.len() > 1 {
-            let arg = args[1];
-            let val: usize = if arg.starts_with("0x") || arg.starts_with("0X") {
-                u32::from_str_radix(&arg[2..], 16).unwrap_or(0) as usize
-            } else {
-                u32::from_str_radix(arg, 16).unwrap_or(0) as usize
-            };
-            if val >= num_entries {
-                num_entries
-            } else {
-                val + 1
-            }
-        } else {
-            num_entries
-        };
-        
-        repl_write(b"\r\n");
-        for vec_num in start_vec..end_vec {
-            let gate_offset = vec_num * 8;
-            
-            // IDT gate format: [offset_low:u16, selector:u16, reserved:u8, attributes:u8, offset_high:u16]
-            let offset_low = u16::from_le_bytes([
-                *idt_ptr.offset(gate_offset as isize),
-                *idt_ptr.offset((gate_offset + 1) as isize),
-            ]);
-            let selector = u16::from_le_bytes([
-                *idt_ptr.offset((gate_offset + 2) as isize),
-                *idt_ptr.offset((gate_offset + 3) as isize),
-            ]);
-            let reserved = *idt_ptr.offset((gate_offset + 4) as isize);
-            let attributes = *idt_ptr.offset((gate_offset + 5) as isize);
-            let offset_high = u16::from_le_bytes([
-                *idt_ptr.offset((gate_offset + 6) as isize),
-                *idt_ptr.offset((gate_offset + 7) as isize),
-            ]);
-            
-            // Reconstruct full offset
-            let offset = ((offset_high as u32) << 16) | (offset_low as u32);
-            
-            // Decode attributes (Intel Manual Vol 3A, Table 3-19)
-            // Byte layout: [P:1 | DPL:2 | S:1 | Type:3 | RPL:1]
-            let gate_type = (attributes >> 4) & 0x7;
-            let dpl = (attributes >> 5) & 0x3;
-            let present = ((attributes >> 7) & 0x1) != 0;
-            
-            // Vector name
-            let name: &[u8] = match vec_num {
-                0 => b"DIVIDE",
-                1 => b"DEBUG",
-                2 => b"NMI",
-                3 => b"BREAK",
-                4 => b"OVRFLOW",
-                5 => b"BOUND",
-                6 => b"INVOP",
-                7 => b"DEVNUL",
-                8 => b"DOUBLF",
-                9 => b"RESERVED",
-                10 => b"INSEGS",
-                11 => b"INSEGP",
-                12 => b"STACK",
-                13 => b"GPFLT",
-                14 => b"PGFLT",
-                15 => b"RESERVED",
-                16 => b"FPE",
-                17 => b"ALGNM",
-                18 => b"MCERR",
-                19 => b"XMR",
-                32 => b"SYSINT",
-                _ => b"UNKNOWN",
-            };
-            
-            // Gate type string
-            let type_str: &[u8] = match gate_type {
-                0 => b"--",
-                1 => b"RES",
-                2 => b"INT32",
-                3 => b"TRAP32",
-                4 => b"INTIG",
-                5 => b"TRPIG",
-                6 => b"INT16",
-                7 => b"TRAP16",
-                8 => b"CALL32",
-                9 => b"TASK32",
-                10 => b"INT16E",
-                11 => b"TRAP16E",
-                12 => b"INTIGE",
-                13 => b"TRPIGE",
-                14 => b"CALL16",
-                15 => b"TASK16",
-                _ => b"????",
-            };
-            
-            // Present indicator
-            let present_str = if present { b"P" } else { b"-" };
-            
-            // Print vector entry
-            repl_write(b"Vec ");
-            let mut buf = [0u8; 10];
-            let len = u32_to_dec(vec_num as u32, &mut buf);
-            if len == 1 { repl_write(b" "); }
-            repl_write(&buf[..len]);
-            repl_write(b": ");
-            repl_write(name);
-            if name.len() < 8 {
-                let pads = 8 - name.len();
-                for _ in 0..pads { repl_write(b" "); }
-            }
-            repl_write(b" ");
-            repl_write(type_str);
-            if type_str.len() < 5 {
-                let pads = 5 - type_str.len();
-                for _ in 0..pads { repl_write(b" "); }
-            }
-            repl_write(b" DPL=");
-            repl_write(&b"0123"[dpl as usize..=dpl as usize]);
-            repl_write(b" ");
-            repl_write(present_str);
-            repl_write(b" 0x");
-            repl_write_hex32(offset);
-            repl_write(b" sel=0x");
-            repl_write_hex16(selector);
-            if reserved != 0 {
-                repl_write(b" res=0x");
-                repl_write_hex16(reserved as u16);
-            }
-            repl_write(b"\r\n");
-        }
-    }
-}
 
 /// Command: tss - Show TSS info
 pub fn cmd_tss(_args: &[&str]) {
@@ -866,31 +610,16 @@ pub fn cmd_testtss(_args: &[&str]) {
 /// Command: dumpall - Full state dump for logging
 pub fn cmd_dumpall(_args: &[&str]) {
     unsafe {
-        repl_write(b"\r\n=== FULL STATE DUMP ===\r\n");
-        repl_write(b"Timestamp: RING0 REPL\r\n");
+        repl_write(b"RING0 REPL\r\n");
     }
     cmd_regs();
     cmd_cr0(&[]);
     cmd_cr4(&[]);
     cmd_eflags(&[]);
-    cmd_stack(&[]);
     cmd_map(&[]);
     cmd_gdt(&[]);
-    cmd_idtdump(&[]);
     cmd_tss(&[]);
     cmd_testtss(&[]);
-}
-
-/// Command: hlt - Halt CPU
-pub fn cmd_hlt(_args: &[&str]) {
-    unsafe {
-        repl_write(b"Halting CPU...\r\n");
-    }
-    loop {
-        unsafe {
-            core::arch::asm!("hlt");
-        }
-    }
 }
 
 /// Command: sti - Set interrupt flag
@@ -906,6 +635,26 @@ pub fn cmd_cli(_args: &[&str]) {
     unsafe {
         repl_write(b"Clearing IF (interrupts disabled)\r\n");
         core::arch::asm!("cli");
+    }
+}
+
+/// Command: tf - Toggle TF (trap/single-step) flag
+pub fn cmd_tf(_args: &[&str]) {
+    unsafe {
+        let mut eflags: u32;
+        core::arch::asm!("pushfd", "pop {0:e}", out(reg) eflags);
+        
+        let tf_enabled = (eflags & 0x100) != 0;
+        
+        if tf_enabled {
+            repl_write(b"Clearing TF (single-step disabled)\r\n");
+            eflags &= !0x100;
+        } else {
+            repl_write(b"Setting TF (single-step enabled)\r\n");
+            eflags |= 0x100;
+        }
+        
+        core::arch::asm!("push {0}", "popfd", in(reg) eflags);
     }
 }
 
@@ -942,179 +691,12 @@ pub fn cmd_help(_args: &[&str]) {
         repl_write(b"continue   - Exit REPL, continue to ring 3\r\n");
         repl_write(b"gpfinfo    - Display GPF fault information\r\n");
         repl_write(b"gpfgregs   - Display GPF fault registers\r\n");
-        repl_write(b"gpfstack [o] - Display GPF fault stack [offset]\r\n");
         repl_write(b"gpfval     - Display kernel validation info\r\n");
         repl_write(b"help       - Show this help\r\n");
         repl_write(b"\r\n");
     }
 }
 
-/// Command: jump - Jump to IDT entry or TSS entry
-/// Usage: jump idt <vector> or jump tss <selector>
-pub fn cmd_jump(args: &[&str]) {
-    unsafe {
-        repl_write(b"\r\n=== JUMP COMMAND ===\r\n");
-        
-        if args.len() < 2 {
-            repl_write(b"Usage: jump <idt|tss> <number>\r\n");
-            repl_write(b"  jump idt <vector> - Trigger IDT interrupt vector\r\n");
-            repl_write(b"  jump tss <selector> - Jump to TSS via task gate\r\n");
-            return;
-        }
-        
-        let target_type = args[0];
-        let num_str = args[1];
-        
-        // Parse number (hex with optional 0x prefix)
-        let num: u32 = if num_str.starts_with("0x") || num_str.starts_with("0X") {
-            u32::from_str_radix(&num_str[2..], 16).unwrap_or(0)
-        } else {
-            u32::from_str_radix(num_str, 16).unwrap_or(0)
-        };
-        
-        repl_write(b"Jump target: ");
-        repl_write_hex32(num);
-        repl_write(b"\r\n");
-        
-        if target_type == "idt" {
-            // Jump to IDT entry (trigger via far call through IDT)
-            if num > 255 {
-                repl_write(b"Error: IDT vector must be 0-255\r\n");
-                return;
-            }
-            
-            let vector = num as u32;
-            repl_write(b"Triggering IDT vector ");
-            repl_write_hex16(vector as u16);
-            repl_write(b" via far CALL through IDT\r\n");
-            
-            // Calculate IDT entry address and do a far call through it
-            // IDT entry is 8 bytes: offset_low(2) + selector(2) + unused(1) + type_attr(1) + offset_high(2)
-            let idt_entry = crate::IDT_BASE as *const u8;
-            let entry_offset = (vector * 8) as usize;
-            
-            // Read the handler offset from the IDT entry
-            let offset_low = u16::from_le_bytes([
-                *idt_entry.offset(entry_offset as isize),
-                *idt_entry.offset((entry_offset + 1) as isize),
-            ]) as u32;
-            let selector = u16::from_le_bytes([
-                *idt_entry.offset((entry_offset + 2) as isize),
-                *idt_entry.offset((entry_offset + 3) as isize),
-            ]);
-            let offset_high = u16::from_le_bytes([
-                *idt_entry.offset((entry_offset + 4) as isize),
-                *idt_entry.offset((entry_offset + 5) as isize),
-            ]) as u32;
-            let handler_addr = offset_low | (offset_high << 16);
-            
-            repl_write(b"Handler at: ");
-            repl_write_hex32(handler_addr);
-            repl_write(b", Selector: 0x");
-            repl_write_hex16(selector);
-            repl_write(b"\r\n");
-            
-            // Do a far call to the handler by pushing selector:offset and retf
-            // First zero-extend selector to 32 bits, then push both
-            let selector32 = selector as u32;
-            core::arch::asm!(
-                "push {1:e}",
-                "push {0:e}",
-                "retf",
-                in(reg) selector32,
-                in(reg) handler_addr,
-                options(noreturn)
-            );
-        } else if target_type == "tss" {
-            // Jump to TSS via task gate (task switch)
-            if num > 0xFFFF {
-                repl_write(b"Error: TSS selector must be 16-bit\r\n");
-                return;
-            }
-            
-            let selector = num as u16;
-            repl_write(b"Jumping to TSS selector 0x");
-            repl_write_hex16(selector);
-            repl_write(b" via JMP (task switch)\r\n");
-            
-            // Use inline assembly to do a far jump to the TSS selector
-            // This triggers a task switch
-            core::arch::asm!(
-                "jmp {0:x}",
-                in(reg) selector,
-                options(noreturn)
-            );
-            
-        } else {
-            repl_write(b"Error: Unknown target type. Use 'idt' or 'tss'\r\n");
-        }
-    }
-}
-
-/// Command: push - Push a value onto the stack
-/// Usage: push <value> (hex, optional 0x prefix)
-pub fn cmd_push(args: &[&str]) {
-    unsafe {
-        repl_write(b"\r\n=== PUSH COMMAND ===\r\n");
-        
-        if args.len() < 1 {
-            repl_write(b"Usage: push <value>\r\n");
-            repl_write(b"  Pushes a 32-bit value onto the current stack\r\n");
-            return;
-        }
-        
-        let value_str = args[0];
-        
-        // Parse value (hex with optional 0x prefix)
-        let value: u32 = if value_str.starts_with("0x") || value_str.starts_with("0X") {
-            u32::from_str_radix(&value_str[2..], 16).unwrap_or(0)
-        } else {
-            u32::from_str_radix(value_str, 16).unwrap_or(0)
-        };
-        
-        repl_write(b"Pushing 0x");
-        repl_write_hex32(value);
-        repl_write(b" onto stack\r\n");
-        
-        // Get current ESP before push
-        let esp_before: u32;
-        core::arch::asm!(
-            "mov {0:e}, esp",
-            out(reg) esp_before
-        );
-        
-        // Push the value onto the stack
-        core::arch::asm!(
-            "push {0:e}",
-            in(reg) value
-        );
-        
-        // Get current ESP after push
-        let esp_after: u32;
-        core::arch::asm!(
-            "mov {0:e}, esp",
-            out(reg) esp_after
-        );
-        
-        repl_write(b"ESP before: 0x");
-        repl_write_hex32(esp_before);
-        repl_write(b"\r\n");
-        repl_write(b"ESP after:  0x");
-        repl_write_hex32(esp_after);
-        repl_write(b"\r\n");
-        
-        // Show the value on the stack
-        let stack_val: u32;
-        core::arch::asm!(
-            "mov {0:e}, [esp]",
-            out(reg) stack_val
-        );
-        
-        repl_write(b"Value at [ESP]: 0x");
-        repl_write_hex32(stack_val);
-        repl_write(b"\r\n");
-    }
-}
 
 /// Command: gpfinfo - Display GPF fault information
 pub fn cmd_gpfinfo(_args: &[&str]) {
@@ -1241,58 +823,6 @@ pub fn cmd_gpfgregs(_args: &[&str]) {
     }
 }
 
-/// Command: gpfstack - Display GPF fault stack dump
-/// Usage: gpfstack [offset]
-pub fn cmd_gpfstack(args: &[&str]) {
-    unsafe {
-        use crate::{GPF_ORIGINAL_ESP, GPF_STACK_OFFSET};
-        
-        repl_write(b"\r\n=== GPF FAULT STACK DUMP ===\r\n");
-        
-        // Parse optional offset argument
-        let mut offset_adjustment: i32 = 0;
-        if args.len() >= 1 {
-            let arg = args[0];
-            if arg.starts_with("0x") || arg.starts_with("0X") {
-                if let Ok(val) = i32::from_str_radix(&arg[2..], 16) {
-                    offset_adjustment = val;
-                }
-            } else if let Ok(val) = arg.parse::<i32>() {
-                offset_adjustment = val;
-            }
-        }
-        
-        let base_addr = GPF_ORIGINAL_ESP.wrapping_add((GPF_STACK_OFFSET + offset_adjustment) as u32);
-        
-        repl_write(b"Base address: 0x");
-        repl_write_hex32(base_addr);
-        repl_write(b"\r\n\r\n");
-        
-        // Print 16 rows of stack (64 bytes each row = 4 values)
-        for row in 0..16 {
-            let addr = base_addr.wrapping_add((row * 16) as u32);
-            
-            // Print address
-            repl_write(b"0x");
-            repl_write_hex32(addr);
-            repl_write(b"  ");
-            
-            // Print 4 32-bit values
-            for col in 0..4 {
-                let val_addr = addr.wrapping_add((col * 4) as u32);
-                let val: u32;
-                core::arch::asm!("mov {0:e}, [{1:e}]", out(reg) val, in(reg) val_addr);
-                
-                repl_write_hex32(val);
-                if col < 3 {
-                    repl_write(b" ");
-                }
-            }
-            repl_write(b"\r\n");
-        }
-    }
-}
-
 /// Command: gpfval - Display kernel validation info (GDT, IDT, TSS)
 pub fn cmd_gpfval(_args: &[&str]) {
     unsafe {
@@ -1388,7 +918,6 @@ pub fn cmd_gpfval(_args: &[&str]) {
     }
 }
 
-/// Helper trait for converting u8 to hex digit
 trait HexDigit {
     fn to_hex_digit(self) -> u8;
 }
@@ -1403,3 +932,4 @@ impl HexDigit for u8 {
         }
     }
 }
+

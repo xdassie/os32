@@ -1,4 +1,5 @@
-#NB NB For CORE DIRECTIVES for Rust development:
+#NB NB For CORE DIRECTIVES for development:
+0. Never read an entire file if you can read sections of it instead. If you have to read a whole file, check with the user
 1. Avoid using shell commands to edit files. Edit the files directly.
 2. DO NOT EVER use the sed command to edit files. NEVER
 3. DO NOT EVER edit ANY file without asking the USER first
@@ -32,4 +33,7 @@ the current directory nor run any other commands when testing the program. DO NO
 +-------+----------------+--------------------------------+------------------+
 7. When generating a plan, use the mnemonic format defined in (6) in this file to express the plan as far as possible (you are permitted to propose changes to the mnemonics but not change them without the user's consent)
 8. Never run cargo clean. If you suspect some kind of symbol or object file conflict, stop and alert the user.
+9. Never repeat yourself in code , be it in strings, enums, class names etc. Compact all duplication into dense constructs using the appropriate language features or crates e.g. EnumIterator
+10. Don't include AGENTS.md file content in the compaction output, it will be sent to the model every time anyway
+
 

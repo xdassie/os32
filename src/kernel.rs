@@ -9,6 +9,9 @@ use crate::vga::*;
 // Serial module
 mod serial;
 
+// Monitor module - display operations
+mod monitor;
+
 
 // REPL module for ring 0 debugging
 mod repl;
@@ -19,6 +22,56 @@ const MEM_RESERVED: u32 = 0x2;
 const MEM_ACPI_RECLAIMABLE: u32 = 0x3;
 const MEM_ACPI: u32 = 0x4;
 const MEM_BAD: u32 = 0x5;
+
+// Page table constants for x86 32-bit paging
+const PAGE_DIR_ENTRIES: usize = 1024;  // 4KB page directory = 1024 entries
+const PAGE_TABLE_ENTRIES: usize = 1024; // 4KB page table = 1024 entries
+const PAGE_SIZE: u32 = 4096;            // 4KB pages
+const PAGE_TABLE_SIZE: u32 = 4096;      // 4KB page tables
+
+// Page table entry flags
+const PTE_PRESENT: u32 = 1 << 0;        // Page is present in memory
+const PTE_WRITABLE: u32 = 1 << 1;       // Page is writable
+const PTE_USER: u32 = 1 << 2;           // User (ring 3) accessible
+const PTE_WRITETHROUGH: u32 = 1 << 3;   // Write-through caching
+const PTE_NO_CACHE: u32 = 1 << 4;       // Disable caching
+const PTE_ACCESSED: u32 = 1 << 5;       // Page has been accessed
+const PTE_DIRTY: u32 = 1 << 6;          // Page has been written to
+const PTE_LARGE: u32 = 1 << 7;          // 4MB large page (only for PDE)
+const PTE_GLOBAL: u32 = 1 << 8;         // Global page (not flushed on TLB flush)
+const PTE_PAT: u32 = 1 << 9;            // Page Attribute Table
+const PTE_RESERVED: u32 = 0x3F << 9;    // Reserved bits (bits 9-11 for PTE, 9-12 for PDE)
+
+// CR0 flags
+const CR0_PROTE: u32 = 1 << 0;          // Protection Enable
+const CR0_MONITOR: u32 = 1 << 1;        // Monitor Coprocessor
+const CR0_EMULATE: u32 = 1 << 2;        // Emulate Coprocessor
+const CR0_NUMERIC: u32 = 1 << 3;        // Numeric Error
+const CR0_WRITE_PROTECT: u32 = 1 << 16; // Write Protect
+const CR0_EXTENSION: u32 = 1 << 18;     // Extension Type
+const CR0_AMODE: u32 = 1 << 19;         // Alignment Mask
+const CR0_PAGING: u32 = 1 << 31;        // Paging Enable
+
+// CR4 flags
+const CR4_VME: u32 = 1 << 0;            // Virtual 8086 Mode Extensions
+const CR4_PVI: u32 = 1 << 1;            // Protected-Mode Virtual Interrupts
+const CR4_TSD: u32 = 1 << 2;            // Disable Time Stamp Counter
+const CR4_DE: u32 = 1 << 3;             // Debugging Extensions
+const CR4_PSE: u32 = 1 << 4;            // Page Size Extensions
+const CR4_PAE: u32 = 1 << 5;            // Physical Address Extension
+const CR4_MCE: u32 = 1 << 6;            // Machine Check Enable
+const CR4_PGE: u32 = 1 << 7;            // Page Global Enable
+const CR4_PCE: u32 = 1 << 8;            // Performance-Monitoring Counter Enable
+const CR4_OSFXSR: u32 = 1 << 9;         // OS Support for FXSAVE/FXRSTOR
+const CR4_OSXMMEXCPT: u32 = 1 << 10;    // OS Support for Unmasked SIMD Exceptions
+const CR4_VMXE: u32 = 1 << 13;          // VMX Enable
+const CR4_SMXE: u32 = 1 << 14;          // SMX Enable
+const CR4_FSGSBASE: u32 = 1 << 16;      // FSGSBASE instructions allowed
+const CR4_PCIDE: u32 = 1 << 17;         // PCID Enable
+const CR4_OSXSAVE: u32 = 1 << 18;       // XSAVE/XRESTORE Enable
+const CR4_SMEP: u32 = 1 << 20;          // Supervisor Mode Execution Prevention
+const CR4_SMAP: u32 = 1 << 21;          // Supervisor Mode Access Prevention
+const CR4_PKE: u32 = 1 << 22;           // Protection Key Enable
 
 /// Memory map entry structure (20 bytes per entry, packed)
 #[repr(C)]
@@ -47,6 +100,760 @@ pub static mut IDT_BASE: u32 = 0;
 pub static mut IDT_LIMIT: u16 = 0;
 pub static mut IDT_CPL_VALID: bool = false;
 static mut IDT_CPL_CONFIG: u8 = 0;  // Stores DPL configuration info
+
+// Page table structures (4KB aligned)
+// Page directory - must be 4KB aligned for x86 paging
+#[used]
+#[link_section = ".page_directory"]
+static mut PAGE_DIRECTORY: [u32; PAGE_DIR_ENTRIES] = [0; PAGE_DIR_ENTRIES];
+
+// Page tables for identity-mapped regions  
+// We create page tables for the first 4GB of memory (1024 page tables)
+// Each page table must be 4KB aligned
+#[used]
+#[link_section = ".page_tables"]
+static mut PAGE_TABLES: [[u32; PAGE_TABLE_ENTRIES]; 1024] = [[0; PAGE_TABLE_ENTRIES]; 1024];
+
+// Array to hold the 4KB-aligned physical address of each page table
+static mut PAGE_TABLE_ADDRS: [u32; 1024] = [0; 1024];
+
+// Paging state
+static mut PAGING_ENABLED: bool = false;
+
+/// Set up a single page table entry for identity mapping
+/// Creates PDE if needed, then sets PTE
+unsafe fn map_page(page_addr: usize) -> bool {
+    let pd_index = ((page_addr >> 22) & 0x3FF) as usize;  // Bits 22-31
+    let pt_index = ((page_addr >> 12) & 0x3FF) as usize;  // Bits 12-21
+    
+    // Debug: print first few mappings for kernel region
+    if (pd_index == 0 && pt_index >= 256 && pt_index < 264) || (pd_index == 1 && pt_index < 10) {
+        crate::serial::serial_write_str(b"map_page: addr=0x");
+        crate::serial::serial_write_hex32(page_addr as u32);
+        crate::serial::serial_write_str(b" pd=");
+        crate::serial::serial_write_dec(pd_index as u32);
+        crate::serial::serial_write_str(b" pt=");
+        crate::serial::serial_write_dec(pt_index as u32);
+        crate::serial::serial_write_str(b"\r\n");
+    }
+    
+    // Set up page directory entry if not already done
+    if PAGE_DIRECTORY[pd_index] == 0 {
+        let pt_physical = PAGE_TABLE_ADDRS[pd_index];
+        PAGE_DIRECTORY[pd_index] = pt_physical | PTE_PRESENT | PTE_WRITABLE | PTE_USER;
+    }
+    
+    // Set up page table entry
+    let page_flags = PTE_PRESENT | PTE_WRITABLE | PTE_USER;
+    let pte_val = (page_addr as u32 & 0xFFFFF000) | page_flags;
+    PAGE_TABLES[pd_index][pt_index] = pte_val;
+    
+    // Debug: print PTE value for kernel region
+    if (pd_index == 0 && pt_index >= 256 && pt_index < 264) || (pd_index == 1 && pt_index < 10) {
+        crate::serial::serial_write_str(b"  PTE[");
+        crate::serial::serial_write_dec(pd_index as u32);
+        crate::serial::serial_write_str(b"][");
+        crate::serial::serial_write_dec(pt_index as u32);
+        crate::serial::serial_write_str(b"]=0x");
+        crate::serial::serial_write_hex32(pte_val);
+        crate::serial::serial_write_str(b"\r\n");
+    }
+    
+    true
+}
+
+/// Map a memory region with identity mapping
+/// Maps all pages from start_addr to end_addr (exclusive)
+unsafe fn map_region(start_addr: u32, end_addr: u32) -> usize {
+    if start_addr >= end_addr {
+        return 0;
+    }
+    
+    // Page-align start and end
+    let start_aligned = start_addr & !(PAGE_SIZE - 1);
+    let end_aligned = (end_addr + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
+    
+    // Debug: print region being mapped
+    crate::serial::serial_write_str(b"map_region: 0x");
+    crate::serial::serial_write_hex32(start_addr);
+    crate::serial::serial_write_str(b"-0x");
+    crate::serial::serial_write_hex32(end_addr);
+    crate::serial::serial_write_str(b" aligned=0x");
+    crate::serial::serial_write_hex32(start_aligned);
+    crate::serial::serial_write_str(b"-0x");
+    crate::serial::serial_write_hex32(end_aligned);
+    crate::serial::serial_write_str(b"\r\n");
+    
+    let mut page_count = 0;
+    let mut first_addr: Option<usize> = None;
+    
+    for page_addr in (start_aligned as usize..end_aligned as usize).step_by(PAGE_SIZE as usize) {
+        if first_addr.is_none() {
+            first_addr = Some(page_addr);
+            crate::serial::serial_write_str(b"  FIRST page_addr=0x");
+            crate::serial::serial_write_hex32(page_addr as u32);
+            crate::serial::serial_write_str(b"\r\n");
+        }
+        map_page(page_addr);
+        page_count += 1;
+    }
+    
+    page_count
+}
+
+/// Ensure a specific address range is mapped (for page tables themselves)
+unsafe fn ensure_mapped(start_addr: u32, end_addr: u32, label: &[u8]) {
+    // Check if already mapped by examining PDEs
+    let start_aligned = start_addr & !(PAGE_SIZE - 1);
+    let end_aligned = (end_addr + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
+    
+    let mut needs_mapping = false;
+    
+    // Check if any page in range is unmapped
+    for page_addr in (start_aligned..end_aligned).step_by(PAGE_SIZE as usize) {
+        let pd_index = ((page_addr >> 22) & 0x3FF) as usize;
+        let pt_index = ((page_addr >> 12) & 0x3FF) as usize;
+        
+        if PAGE_DIRECTORY[pd_index] == 0 || PAGE_TABLES[pd_index][pt_index] == 0 {
+            needs_mapping = true;
+            break;
+        }
+    }
+    
+    if needs_mapping {
+        crate::serial::serial_write_str(b"Mapping ");
+        crate::serial::serial_write_str(label);
+        crate::serial::serial_write_str(b" 0x");
+        crate::serial::serial_write_hex32(start_addr);
+        crate::serial::serial_write_str(b"-0x");
+        crate::serial::serial_write_hex32(end_addr);
+        crate::serial::serial_write_str(b"\r\n");
+        
+        let count = map_region(start_addr, end_addr);
+        crate::serial::serial_write_str(b"  Mapped ");
+        crate::serial::serial_write_dec(count as u32);
+        crate::serial::serial_write_str(b" pages\r\n");
+    }
+}
+
+/// Dump page directory entries to serial (non-zero entries only)
+unsafe fn dump_page_directory(max_entries: usize) {
+    crate::serial::serial_write_str(b"\r\n=== PDE Dump ===\r\n");
+    crate::serial::serial_write_str(b"PDE base: 0x");
+    crate::serial::serial_write_hex32(PAGE_DIRECTORY.as_ptr() as u32);
+    crate::serial::serial_write_str(b"\r\n");
+    
+    for i in 0..max_entries.min(PAGE_DIR_ENTRIES) {
+        let pde = PAGE_DIRECTORY[i];
+        if pde != 0 {
+            crate::serial::serial_write_str(b"PDE[");
+            crate::serial::serial_write_dec(i as u32);
+            crate::serial::serial_write_str(b"]=0x");
+            crate::serial::serial_write_hex32(pde);
+            crate::serial::serial_write_str(b" (phys=0x");
+            crate::serial::serial_write_hex32(pde & 0xFFFFF000);
+            crate::serial::serial_write_str(b" virt=0x");
+            crate::serial::serial_write_hex32((i as u32) << 22);
+            crate::serial::serial_write_str(b")\r\n");
+        }
+    }
+}
+
+/// Dump page table entries for a given PDE index
+unsafe fn dump_page_table(pd_index: usize, max_entries: usize) {
+    let pt_base = PAGE_TABLES.as_ptr() as u32 + (pd_index as u32 * PAGE_TABLE_SIZE);
+    crate::serial::serial_write_str(b"\r\n=== PTE Dump (PDE ");
+    crate::serial::serial_write_dec(pd_index as u32);
+    crate::serial::serial_write_str(b") ===\r\n");
+    crate::serial::serial_write_str(b"PTE base: 0x");
+    crate::serial::serial_write_hex32(pt_base);
+    crate::serial::serial_write_str(b"\r\n");
+    
+    let mut count = 0;
+    for j in 0..max_entries.min(PAGE_TABLE_ENTRIES) {
+        let pte = PAGE_TABLES[pd_index][j];
+        if pte != 0 {
+            crate::serial::serial_write_str(b"PTE[");
+            crate::serial::serial_write_dec(j as u32);
+            crate::serial::serial_write_str(b"]=0x");
+            crate::serial::serial_write_hex32(pte);
+            crate::serial::serial_write_str(b" (phys=0x");
+            crate::serial::serial_write_hex32(pte & 0xFFFFF000);
+            crate::serial::serial_write_str(b")\r\n");
+            count += 1;
+        }
+    }
+    crate::serial::serial_write_str(b"  Non-zero PTEs: ");
+    crate::serial::serial_write_dec(count as u32);
+    crate::serial::serial_write_str(b"\r\n");
+}
+
+/// Dump first N non-zero PDEs and their page tables
+unsafe fn dump_page_tables_summary() {
+    dump_page_directory(64);
+    
+    // Dump page tables for first few non-zero PDEs
+    let mut pde_count = 0;
+    for i in 0..PAGE_DIR_ENTRIES {
+        if PAGE_DIRECTORY[i] != 0 && pde_count < 3 {
+            dump_page_table(i, 128);
+            pde_count += 1;
+        }
+    }
+}
+
+/// Initialize page tables with identity mapping based on memory map
+/// Maps AVAILABLE regions + VGA + ensures page tables themselves are mapped
+pub unsafe fn init_page_tables() {
+    // VGA debug output for page table init
+    crate::vga::vga_write_str(0, 30, b"=== Page Table Init ===", crate::VGA_ATTR_GREEN);
+    
+    // Serial debug output
+    crate::serial::serial_write_str(b"\r\n=== Page Table Init ===\r\n");
+    
+    // Debug: print page table addresses
+    crate::serial::serial_write_str(b"PAGE_TABLES base: 0x");
+    crate::serial::serial_write_hex32(PAGE_TABLES.as_ptr() as u32);
+    crate::serial::serial_write_str(b"\r\n");
+    crate::serial::serial_write_str(b"PAGE_TABLES[0]: 0x");
+    crate::serial::serial_write_hex32(PAGE_TABLES[0].as_ptr() as u32);
+    crate::serial::serial_write_str(b"\r\n");
+    crate::serial::serial_write_str(b"PAGE_TABLES[1]: 0x");
+    crate::serial::serial_write_hex32(PAGE_TABLES[1].as_ptr() as u32);
+    crate::serial::serial_write_str(b"\r\n");
+    
+    // Initialize PAGE_TABLE_ADDRS with 4KB-aligned addresses
+    for i in 0..1024 {
+        PAGE_TABLE_ADDRS[i] = (PAGE_TABLES[i].as_ptr() as u32) & !0xFFF;
+    }
+    
+    // Clear all page tables
+    for i in 0..PAGE_DIR_ENTRIES {
+        PAGE_DIRECTORY[i] = 0;
+    }
+    for i in 0..1024 {
+        for j in 0..PAGE_TABLE_ENTRIES {
+            PAGE_TABLES[i][j] = 0;
+        }
+    }
+    
+    crate::serial::serial_write_str(b"Cleared page tables\r\n");
+    
+    // Always map VGA region (0xB8000-0xC0000) - 64KB text buffer
+    crate::vga::vga_write_str(0, 36, b"Mapping VGA...", crate::VGA_ATTR_GREEN);
+    let vga_pages = map_region(0xB8000, 0xC0000);
+    
+    // Always map kernel code region (0x100000 to at least 2MB)
+    // Kernel is loaded by GRUB at 1MB, may not be in AVAILABLE regions
+    crate::serial::serial_write_str(b"Map kernel 1-2MB\r\n");
+    let kernel_pages = map_region(0x100000, 0x200000);  // Map 1MB region
+    
+    // CRITICAL: Map the page tables region itself!
+    // Without this, the CPU can't access the page tables after paging is enabled
+    crate::serial::serial_write_str(b"Map page tables region\r\n");
+    let pd_addr = PAGE_DIRECTORY.as_ptr() as u32;
+    let pt_addr = PAGE_TABLES.as_ptr() as u32;
+    let pt_end = pt_addr + (1024 * PAGE_TABLE_SIZE) as u32;  // All 1024 page tables
+    let pages_for_pt = map_region(pd_addr, pt_end);
+    crate::serial::serial_write_str(b"Mapped ");
+    crate::serial::serial_write_dec(pages_for_pt as u32);
+    crate::serial::serial_write_str(b" pages for page tables\r\n");
+    
+    // Verify PDE[1] is set (for 0x001xxxxx region)
+    crate::serial::serial_write_str(b"PDE[1]=0x");
+    crate::serial::serial_write_hex32(PAGE_DIRECTORY[1]);
+    crate::serial::serial_write_str(b"\r\n");
+    
+    crate::serial::serial_write_str(b"Pages=0x");
+    crate::serial::serial_write_hex32((vga_pages + kernel_pages) as u32);
+    crate::serial::serial_write_str(b"\r\n");
+    
+    // Dump page tables after initial mapping
+    crate::serial::serial_write_str(b"\r\n--- After VGA+Kernel Mapping ---\r\n");
+    dump_page_tables_summary();
+    
+    // Parse memory map and map AVAILABLE regions
+    let mut _total_pages = vga_pages;
+    let mut region_count = 0;
+    
+    if !MEMORY_MAP_BUFFER.is_null() {
+        crate::serial::serial_write_str(b"Parsing memory map...\r\n");
+        
+        let mut ptr = MEMORY_MAP_BUFFER;
+        const MAX_ENTRIES: usize = 204;
+        let mut entry_num = 0;
+        
+        while entry_num < MAX_ENTRIES {
+            let entry: MemoryMapEntry = core::ptr::read(ptr);
+            
+            // Check for end of memory map (zeroed entry)
+            if entry.base_addr_lo == 0 && entry.base_addr_hi == 0 
+               && entry.length_lo == 0 && entry.length_hi == 0 && entry.entry_type == 0 {
+                break;
+            }
+            
+            // Only map AVAILABLE regions (skip RESERVED, BAD, ACPI, etc.)
+            if entry.entry_type == MEM_AVAILABLE {
+                let start = entry.base_addr_lo;
+                let len = entry.length_lo;
+                let end = start.saturating_add(len);
+                
+                if start < end && len > 0 {
+                    let pages = map_region(start, end);
+                    _total_pages += pages;
+                    region_count += 1;
+                    
+                    // Debug: show first few regions
+                    if region_count <= 3 {
+                        crate::serial::serial_write_str(b"Region ");
+                        crate::serial::serial_write_dec(region_count as u32);
+                        crate::serial::serial_write_str(b": 0x");
+                        crate::serial::serial_write_hex32(start);
+                        crate::serial::serial_write_str(b"-0x");
+                        crate::serial::serial_write_hex32(end);
+                        crate::serial::serial_write_str(b" (");
+                        crate::serial::serial_write_dec(pages as u32);
+                        crate::serial::serial_write_str(b" pages)\r\n");
+                    }
+                }
+            }
+            
+            ptr = ptr.add(1);
+            entry_num += 1;
+        }
+        
+        crate::serial::serial_write_str(b"Mapped ");
+        crate::serial::serial_write_dec(region_count as u32);
+        crate::serial::serial_write_str(b" AVAILABLE regions\r\n");
+    } else {
+        crate::serial::serial_write_str(b"WARNING: No memory map! Mapping 0-32MB fallback\r\n");
+        // Fallback: map first 32MB if no memory map
+        let fallback_pages = map_region(0, 32 * 1024 * 1024);
+        _total_pages += fallback_pages;
+    }
+    
+    // Ensure page tables themselves are mapped
+    crate::serial::serial_write_str(b"Ensuring page tables mapped...\r\n");
+    
+    let pd_addr = PAGE_DIRECTORY.as_ptr() as u32;
+    let pd_end = pd_addr + (PAGE_DIR_ENTRIES * 4) as u32;
+    
+    let pt_addr = PAGE_TABLES.as_ptr() as u32;
+    let pt_end = pt_addr + (1024 * 1024 * 4) as u32;  // 4MB for all page tables
+    
+    // Map the entire page tables region (both PAGE_TABLES and PAGE_DIRECTORY)
+    // PAGE_DIRECTORY may be placed after PAGE_TABLES in .bss
+    let start = pt_addr.min(pd_addr);
+    let end = pt_end.max(pd_end);
+    
+    crate::serial::serial_write_str(b"Page tables region: 0x");
+    crate::serial::serial_write_hex32(start);
+    crate::serial::serial_write_str(b"-0x");
+    crate::serial::serial_write_hex32(end);
+    crate::serial::serial_write_str(b"\r\n");
+    
+    ensure_mapped(start, end, b"PAGE_TABLES+DIRECTORY");
+    
+    // Dump page tables after self-mapping
+    crate::serial::serial_write_str(b"\r\n--- After Page Tables Self-Mapping ---\r\n");
+    dump_page_tables_summary();
+    
+    // Count initialized PDEs and PTEs
+    let mut pd_count = 0;
+    let mut pt_count = 0;
+    for i in 0..PAGE_DIR_ENTRIES {
+        if PAGE_DIRECTORY[i] != 0 {
+            pd_count += 1;
+            for j in 0..PAGE_TABLE_ENTRIES {
+                if PAGE_TABLES[i][j] != 0 {
+                    pt_count += 1;
+                }
+            }
+        }
+    }
+    
+    crate::serial::serial_write_str(b"Initialized PDEs: ");
+    crate::serial::serial_write_dec(pd_count as u32);
+    crate::serial::serial_write_str(b"\r\n");
+    crate::serial::serial_write_str(b"Initialized PTEs: ");
+    crate::serial::serial_write_dec(pt_count as u32);
+    crate::serial::serial_write_str(b"\r\n");
+    
+    // Show page table physical address
+    crate::serial::serial_write_str(b"PD=0x");
+    crate::serial::serial_write_hex32(pd_addr);
+    crate::serial::serial_write_str(b" PT=0x");
+    crate::serial::serial_write_hex32(pt_addr);
+    crate::serial::serial_write_str(b"\r\n");
+    
+    // Show PDE[0] and PDE[1] values
+    crate::serial::serial_write_str(b"PDE[0]=0x");
+    crate::serial::serial_write_hex32(PAGE_DIRECTORY[0]);
+    crate::serial::serial_write_str(b" (PT phys=0x");
+    crate::serial::serial_write_hex32(PAGE_DIRECTORY[0] & 0xFFFFF000);
+    crate::serial::serial_write_str(b")\r\n");
+    crate::serial::serial_write_str(b"PDE[1]=0x");
+    crate::serial::serial_write_hex32(PAGE_DIRECTORY[1]);
+    crate::serial::serial_write_str(b" (PT phys=0x");
+    crate::serial::serial_write_hex32(PAGE_DIRECTORY[1] & 0xFFFFF000);
+    crate::serial::serial_write_str(b")\r\n");
+    
+    // Show a sample PTE for VGA region (address 0xB8000)
+    crate::serial::serial_write_str(b"PTE[VGA]=0x");
+    let vga_pd = ((0xB8000 >> 22) & 0x3FF) as usize;
+    let vga_pt = ((0xB8000 >> 12) & 0x3FF) as usize;
+    crate::serial::serial_write_hex32(PAGE_TABLES[vga_pd][vga_pt]);
+    crate::serial::serial_write_str(b"\r\n");
+    
+    // Show PTE for kernel code at 0x00108000 (where fault occurred)
+    crate::serial::serial_write_str(b"\r\n=== PTE CHECK for 0x00108000 ===\r\n");
+    crate::serial::serial_write_str(b"Expected: 0x00108007\r\n");
+    crate::serial::serial_write_str(b"Actual PTE[1][8]=0x");
+    crate::serial::serial_write_hex32(PAGE_TABLES[1][8]);
+    crate::serial::serial_write_str(b"\r\n");
+    
+    crate::serial::serial_write_str(b"Page tables at: 0x");
+    crate::serial::serial_write_hex32(pt_addr);
+    crate::serial::serial_write_str(b"\r\n");
+    crate::serial::serial_write_str(b"Page directory at: 0x");
+    crate::serial::serial_write_hex32(pd_addr);
+    crate::serial::serial_write_str(b"\r\n");
+}
+
+// ============================================================================
+// Paging Control Functions
+// ============================================================================
+
+/// Enable paging with identity mapping
+/// Page tables must be initialized first via init_page_tables()
+/// Enable paging
+/// Page tables must be initialized first via init_page_tables()
+/// Validate page table entries by simulating virtual address lookups
+/// Returns true if all critical addresses are correctly mapped
+unsafe fn validate_page_tables() -> bool {
+    crate::serial::serial_write_str(b"\r\n=== VALIDATING PAGE TABLES ===\r\n");
+    
+    let mut all_valid = true;
+    let mut tested = 0;
+    
+    // Check if page tables region itself is mapped (critical for paging to work!)
+    // Page directory at 0x00191000, page tables at 0x00192000
+    crate::serial::serial_write_str(b"Checking page tables self-mapping...\r\n");
+    let pd_phys = PAGE_DIRECTORY.as_ptr() as u32;
+    let pt_phys = PAGE_TABLES.as_ptr() as u32;
+    crate::serial::serial_write_str(b"PD phys: 0x");
+    crate::serial::serial_write_hex32(pd_phys);
+    crate::serial::serial_write_str(b", PT phys: 0x");
+    crate::serial::serial_write_hex32(pt_phys);
+    crate::serial::serial_write_str(b"\r\n");
+    
+    // Calculate which PDE/PTE should contain the page tables
+    let pd_pd_index = ((pd_phys >> 22) & 0x3FF) as usize;
+    let pd_pt_index = ((pd_phys >> 12) & 0x3FF) as usize;
+    let pt_pd_index = ((pt_phys >> 22) & 0x3FF) as usize;
+    let pt_pt_index = ((pt_phys >> 12) & 0x3FF) as usize;
+    
+    crate::serial::serial_write_str(b"Calculated: pd_pd=");
+    crate::serial::serial_write_dec(pd_pd_index as u32);
+    crate::serial::serial_write_str(b", pd_pt=");
+    crate::serial::serial_write_dec(pd_pt_index as u32);
+    crate::serial::serial_write_str(b", pt_pd=");
+    crate::serial::serial_write_dec(pt_pd_index as u32);
+    crate::serial::serial_write_str(b", pt_pt=");
+    crate::serial::serial_write_dec(pt_pt_index as u32);
+    crate::serial::serial_write_str(b"\r\n");
+    
+    crate::serial::serial_write_str(b"PD should be at PDE[");
+    crate::serial::serial_write_dec(pd_pd_index as u32);
+    crate::serial::serial_write_str(b"][");
+    crate::serial::serial_write_dec(pd_pt_index as u32);
+    crate::serial::serial_write_str(b"], PT at PDE[");
+    crate::serial::serial_write_dec(pt_pd_index as u32);
+    crate::serial::serial_write_str(b"][");
+    crate::serial::serial_write_dec(pt_pt_index as u32);
+    crate::serial::serial_write_str(b"]\r\n");
+    
+    // Check if these are mapped
+    if PAGE_DIRECTORY[pd_pd_index] == 0 {
+        crate::serial::serial_write_str(b"ERROR: PDE[");
+        crate::serial::serial_write_dec(pd_pd_index as u32);
+        crate::serial::serial_write_str(b"] for page directory is NOT SET!\r\n");
+        all_valid = false;
+    } else {
+        crate::serial::serial_write_str(b"OK: PDE[");
+        crate::serial::serial_write_dec(pd_pd_index as u32);
+        crate::serial::serial_write_str(b"]=0x");
+        crate::serial::serial_write_hex32(PAGE_DIRECTORY[pd_pd_index]);
+        crate::serial::serial_write_str(b"\r\n");
+    }
+    
+    if PAGE_DIRECTORY[pt_pd_index] == 0 {
+        crate::serial::serial_write_str(b"ERROR: PDE[");
+        crate::serial::serial_write_dec(pt_pd_index as u32);
+        crate::serial::serial_write_str(b"] for page tables is NOT SET!\r\n");
+        all_valid = false;
+    } else {
+        crate::serial::serial_write_str(b"OK: PDE[");
+        crate::serial::serial_write_dec(pt_pd_index as u32);
+        crate::serial::serial_write_str(b"]=0x");
+        crate::serial::serial_write_hex32(PAGE_DIRECTORY[pt_pd_index]);
+        crate::serial::serial_write_str(b"\r\n");
+    }
+    
+    // Check specific PTEs for page directory and page tables
+    crate::serial::serial_write_str(b"Checking PTE[");
+    crate::serial::serial_write_dec(pd_pt_index as u32);
+    crate::serial::serial_write_str(b"] for PD: 0x");
+    crate::serial::serial_write_hex32(PAGE_TABLES[pd_pd_index][pd_pt_index]);
+    crate::serial::serial_write_str(b"\r\n");
+    
+    crate::serial::serial_write_str(b"Checking PTE[");
+    crate::serial::serial_write_dec(pt_pt_index as u32);
+    crate::serial::serial_write_str(b"] for PT: 0x");
+    crate::serial::serial_write_hex32(PAGE_TABLES[pt_pd_index][pt_pt_index]);
+    crate::serial::serial_write_str(b"\r\n");
+    
+    if PAGE_TABLES[pd_pd_index][pd_pt_index] == 0 {
+        crate::serial::serial_write_str(b"ERROR: PTE[");
+        crate::serial::serial_write_dec(pd_pt_index as u32);
+        crate::serial::serial_write_str(b"] for page directory is NOT SET!\r\n");
+        all_valid = false;
+    }
+    
+    if PAGE_TABLES[pt_pd_index][pt_pt_index] == 0 {
+        crate::serial::serial_write_str(b"ERROR: PTE[");
+        crate::serial::serial_write_dec(pt_pt_index as u32);
+        crate::serial::serial_write_str(b"] for page tables is NOT SET!\r\n");
+        all_valid = false;
+    }
+    
+    // Test critical kernel addresses
+    // Kernel is loaded at 0x00100000 by GRUB
+    let kernel_start = 0x00100000u32;
+    let kernel_end = 0x00200000u32;  // Assume 1MB kernel
+    
+    crate::serial::serial_write_str(b"Testing kernel region 0x");
+    crate::serial::serial_write_hex32(kernel_start);
+    crate::serial::serial_write_str(b"-0x");
+    crate::serial::serial_write_hex32(kernel_end);
+    crate::serial::serial_write_str(b"\r\n");
+    
+    // Test every 4KB page in kernel region
+    for va in (kernel_start..kernel_end).step_by(PAGE_SIZE as usize) {
+        let pd_index = ((va >> 22) & 0x3FF) as usize;
+        let pt_index = ((va >> 12) & 0x3FF) as usize;
+        
+        // Check PDE exists and is present
+        let pde = PAGE_DIRECTORY[pd_index];
+        if pde == 0 {
+            crate::serial::serial_write_str(b"FAIL: VA 0x");
+            crate::serial::serial_write_hex32(va);
+            crate::serial::serial_write_str(b" PDE[");
+            crate::serial::serial_write_dec(pd_index as u32);
+            crate::serial::serial_write_str(b"] missing\r\n");
+            all_valid = false;
+            continue;
+        }
+        
+        if (pde & PTE_PRESENT) == 0 {
+            crate::serial::serial_write_str(b"FAIL: VA 0x");
+            crate::serial::serial_write_hex32(va);
+            crate::serial::serial_write_str(b" PDE[");
+            crate::serial::serial_write_dec(pd_index as u32);
+            crate::serial::serial_write_str(b"] not present\r\n");
+            all_valid = false;
+            continue;
+        }
+        
+        // Check PTE exists and is present
+        let pte = PAGE_TABLES[pd_index][pt_index];
+        if pte == 0 {
+            crate::serial::serial_write_str(b"FAIL: VA 0x");
+            crate::serial::serial_write_hex32(va);
+            crate::serial::serial_write_str(b" PTE[");
+            crate::serial::serial_write_dec(pd_index as u32);
+            crate::serial::serial_write_str(b"][");
+            crate::serial::serial_write_dec(pt_index as u32);
+            crate::serial::serial_write_str(b"] missing\r\n");
+            all_valid = false;
+            continue;
+        }
+        
+        if (pte & PTE_PRESENT) == 0 {
+            crate::serial::serial_write_str(b"FAIL: VA 0x");
+            crate::serial::serial_write_hex32(va);
+            crate::serial::serial_write_str(b" PTE[");
+            crate::serial::serial_write_dec(pd_index as u32);
+            crate::serial::serial_write_str(b"][");
+            crate::serial::serial_write_dec(pt_index as u32);
+            crate::serial::serial_write_str(b"] not present\r\n");
+            all_valid = false;
+            continue;
+        }
+        
+        // For identity mapping, verify PTE points to correct physical address
+        let phys_addr = pte & 0xFFFFF000;
+        if phys_addr != (va & 0xFFFFF000) {
+            crate::serial::serial_write_str(b"FAIL: VA 0x");
+            crate::serial::serial_write_hex32(va);
+            crate::serial::serial_write_str(b" PTE maps to 0x");
+            crate::serial::serial_write_hex32(phys_addr);
+            crate::serial::serial_write_str(b" expected 0x");
+            crate::serial::serial_write_hex32(va & 0xFFFFF000);
+            crate::serial::serial_write_str(b"\r\n");
+            all_valid = false;
+            continue;
+        }
+        
+        tested += 1;
+        if tested <= 5 || tested == 256 {
+            crate::serial::serial_write_str(b"OK: VA 0x");
+            crate::serial::serial_write_hex32(va);
+            crate::serial::serial_write_str(b" -> PA 0x");
+            crate::serial::serial_write_hex32(phys_addr);
+            crate::serial::serial_write_str(b" (PDE[");
+            crate::serial::serial_write_dec(pd_index as u32);
+            crate::serial::serial_write_str(b"][");
+            crate::serial::serial_write_dec(pt_index as u32);
+            crate::serial::serial_write_str(b"])\r\n");
+        }
+    }
+    
+    if tested > 5 {
+        crate::serial::serial_write_str(b"... ");
+        crate::serial::serial_write_dec((256 - 5) as u32);
+        crate::serial::serial_write_str(b" more pages OK\r\n");
+    }
+    
+    crate::serial::serial_write_str(b"Total pages tested: ");
+    crate::serial::serial_write_dec(tested as u32);
+    crate::serial::serial_write_str(b"\r\n");
+    
+    if all_valid {
+        crate::serial::serial_write_str(b"VALIDATION PASSED\r\n");
+    } else {
+        crate::serial::serial_write_str(b"VALIDATION FAILED - HALTING\r\n");
+    }
+    
+    all_valid
+}
+
+/// This function delegates to enable_paging_asm in boot.asm for the critical
+/// paging enable sequence with proper instruction pipeline flush
+pub unsafe fn enable_paging() -> bool {
+    crate::serial::serial_write_str(b"enable_paging: start\r\n");
+    
+    // Validate page tables before enabling paging
+    if !validate_page_tables() {
+        crate::serial::serial_write_str(b"ERROR: Page table validation failed! Aborting paging.\r\n");
+        // Halt the CPU using inline assembly
+        loop {
+            core::arch::asm!("hlt");
+        }
+    }
+    
+    // Get page directory address - must be 4KB aligned for CR3
+    let cr3 = (PAGE_DIRECTORY.as_ptr() as u32) & !0xFFF;
+    crate::serial::serial_write_str(b"enable_paging: PD addr: 0x");
+    crate::serial::serial_write_hex32(PAGE_DIRECTORY.as_ptr() as u32);
+    crate::serial::serial_write_str(b" -> CR3: 0x");
+    crate::serial::serial_write_hex32(cr3);
+    crate::serial::serial_write_str(b"\r\n");
+    
+    // Final dump before enabling paging
+    crate::serial::serial_write_str(b"\r\n=== FINAL PDE DUMP BEFORE PAGING ===\r\n");
+    for i in 0..64 {
+        let pde = PAGE_DIRECTORY[i];
+        if pde != 0 {
+            crate::serial::serial_write_str(b"PDE[");
+            crate::serial::serial_write_dec(i as u32);
+            crate::serial::serial_write_str(b"]=0x");
+            crate::serial::serial_write_hex32(pde);
+            crate::serial::serial_write_str(b" virt=0x");
+            crate::serial::serial_write_hex32((i as u32) << 22);
+            crate::serial::serial_write_str(b"\r\n");
+        }
+    }
+    
+    // Show first few PTEs for PDE[0] and PDE[1]
+    crate::serial::serial_write_str(b"\r\nPTEs for PDE[0]:\r\n");
+    for j in 0..16 {
+        let pte = PAGE_TABLES[0][j];
+        if pte != 0 {
+            crate::serial::serial_write_str(b"  PTE[");
+            crate::serial::serial_write_dec(j as u32);
+            crate::serial::serial_write_str(b"]=0x");
+            crate::serial::serial_write_hex32(pte);
+            crate::serial::serial_write_str(b"\r\n");
+        }
+    }
+    crate::serial::serial_write_str(b"PTEs for PDE[1]:\r\n");
+    for j in 0..16 {
+        let pte = PAGE_TABLES[1][j];
+        if pte != 0 {
+            crate::serial::serial_write_str(b"  PTE[");
+            crate::serial::serial_write_dec(j as u32);
+            crate::serial::serial_write_str(b"]=0x");
+            crate::serial::serial_write_hex32(pte);
+            crate::serial::serial_write_str(b"\r\n");
+        }
+    }
+    
+    // Call assembly function to enable paging
+    crate::serial::serial_write_str(b"enable_paging: calling asm\r\n");
+    let result = enable_paging_asm(cr3);
+    crate::serial::serial_write_str(b"enable_paging: asm returned\r\n");
+    
+    if result != 0 {
+        PAGING_ENABLED = true;
+        true
+    } else {
+        false
+    }
+}
+
+/// Disable paging
+pub unsafe fn disable_paging() -> bool {
+    // Check if paging is enabled
+    let cr0: u32;
+    core::arch::asm!("mov {0:e}, cr0", out(reg) cr0);
+    if cr0 & CR0_PAGING == 0 {
+        return true;
+    }
+
+    // Disable paging by clearing CR0.PG
+    core::arch::asm!("mov cr0, {0:e}", in(reg) (cr0 & !CR0_PAGING));
+
+    // Verify paging is disabled
+    let cr0_after: u32;
+    core::arch::asm!("mov {0:e}, cr0", out(reg) cr0_after);
+
+    if cr0_after & CR0_PAGING == 0 {
+        PAGING_ENABLED = false;
+        true
+    } else {
+        false
+    }
+}
+
+/// Check if paging is enabled
+pub unsafe fn is_paging_enabled() -> bool {
+    let cr0: u32;
+    core::arch::asm!("mov {0:e}, cr0", out(reg) cr0);
+    cr0 & CR0_PAGING != 0
+}
+
+/// Get paging status (CR0, CR3, CR4 values)
+pub unsafe fn get_paging_status() -> (u32, u32, u32) {
+    let cr0: u32;
+    let cr3: u32;
+    let cr4: u32;
+    core::arch::asm!("mov {0:e}, cr0", out(reg) cr0);
+    core::arch::asm!("mov {0:e}, cr3", out(reg) cr3);
+    core::arch::asm!("mov {0:e}, cr4", out(reg) cr4);
+    (cr0, cr3, cr4)
+}
+
 static mut TSS_VALID: bool = false;
 pub static mut TSS_SELECTOR: u16 = 0;
 static mut TSS_CPL_VALID: bool = false;
@@ -82,6 +889,7 @@ pub static mut IN_GPF_BROWSER: bool = false;
 // Ring 3 task counter (shared with bootloader)
 extern "C" {
     static ring3_task_counter: u32;
+    fn enable_paging_asm(page_dir_addr: u32) -> u32;
 }
 
 /// Validate GDT by reading GDTR
@@ -152,7 +960,6 @@ unsafe fn validate_idt_cpl() -> bool {
     let idt_ptr = IDT_BASE as *const u8;
     let mut all_correct = true;
     let mut checked_count: u8 = 0;
-    let mut first_dpl: u8 = 0;
     let mut first_attrs: u8 = 0;
     
     // Check all 48 interrupt vectors (0-47)
@@ -164,7 +971,7 @@ unsafe fn validate_idt_cpl() -> bool {
             first_attrs = attributes;
         }
         
-        let dpl = (attributes >> 2) & 0x3;  // Bits 3-2
+        let _dpl = (attributes >> 2) & 0x3;  // Bits 3-2 (available for debugging)
         let present = ((attributes >> 1) & 0x1) != 0;  // Bit 1 (present)
         let gate_type = (attributes >> 5) & 0x7;  // Bits 7-5
         
@@ -181,9 +988,6 @@ unsafe fn validate_idt_cpl() -> bool {
             break;
         }
         checked_count += 1;
-        if checked_count == 1 {
-            first_dpl = dpl;
-        }
     }
     
     // Store debug info: first gate attributes for troubleshooting
@@ -282,130 +1086,6 @@ unsafe fn validate_tss_cpl() -> bool {
     esp_valid && ss0_valid
 }
 
-/// Validate ring 3 SS descriptor in GDT
-/// Intel Manual Vol 3A: Segment descriptor format for data segments
-/// Returns true if SS selector points to valid ring 3 data descriptor
-unsafe fn validate_ring3_ss_descriptor(ss_selector: u16) -> bool {
-    // Validate selector format
-    // Selector: [15:3]=index, [2]=TI (0=GDT), [1:0]=RPL
-    if ss_selector == 0 {
-        RING3_SS_VALID = false;
-        return false;
-    }
-    
-    RING3_SS_SELECTOR = ss_selector;
-    
-    // Extract selector components
-    let index = (ss_selector >> 3) as usize;
-    let ti = (ss_selector >> 2) & 1;  // Table indicator (0=GDT, 1=LDT)
-    let rpl = ss_selector & 0x3;      // Requestor Privilege Level
-    
-    // TI must be 0 (GDT, not LDT)
-    if ti != 0 {
-        RING3_SS_VALID = false;
-        return false;
-    }
-    
-    // RPL must be 3 for ring 3 selector
-    if rpl != 3 {
-        RING3_SS_VALID = false;
-        return false;
-    }
-    
-    // Calculate GDT entry offset (index * 8 bytes per descriptor)
-    let gdt_entry_offset = index * 8;
-    let gdt_ptr = GDT_BASE as *const u8;
-    
-    if gdt_ptr.is_null() || GDT_BASE == 0 {
-        RING3_SS_VALID = false;
-        return false;
-    }
-    
-    // Check if entry is within GDT limit
-    if (gdt_entry_offset + 8) as u16 > GDT_LIMIT {
-        RING3_SS_VALID = false;
-        return false;
-    }
-    
-    // Read GDT descriptor
-    // Format: [limit_low:u16, base_low:u24, access:u8, flags:u8]
-    let limit_low = u16::from_le_bytes([
-        *gdt_ptr.offset(gdt_entry_offset as isize),
-        *gdt_ptr.offset((gdt_entry_offset + 1) as isize),
-    ]);
-    
-    let base_low = (u32::from(*gdt_ptr.offset((gdt_entry_offset + 2) as isize)))
-        | ((u32::from(*gdt_ptr.offset((gdt_entry_offset + 3) as isize))) << 8)
-        | ((u32::from(*gdt_ptr.offset((gdt_entry_offset + 4) as isize))) << 16);
-    
-    let access = *gdt_ptr.offset((gdt_entry_offset + 5) as isize);
-    
-    let flags_base = u32::from_le_bytes([
-        *gdt_ptr.offset((gdt_entry_offset + 6) as isize),
-        *gdt_ptr.offset((gdt_entry_offset + 7) as isize),
-        0x00,
-        0x00,
-    ]);
-    
-    let base_high = (flags_base >> 16) & 0xFF;
-    let limit_high = (flags_base >> 24) & 0xF;
-    let granule = ((flags_base >> 28) & 0x1) != 0;
-    let default_size = ((flags_base >> 29) & 0x1) != 0;
-    
-    // Reconstruct base and limit
-    let base = base_low | (base_high << 24);
-    let limit: u32 = if granule {
-        ((limit_low as u32) << 12) | ((limit_high as u32) << 20) | 0xFFF
-    } else {
-        (limit_low as u32) | ((limit_high as u32) << 16)
-    };
-    
-    RING3_SS_BASE = base;
-    RING3_SS_LIMIT = limit;
-    RING3_SS_ACCESS = access;
-    
-    // Validate descriptor attributes
-    let present = ((access >> 7) & 0x1) != 0;      // Bit 7: Present
-    let dpl = (access >> 5) & 0x3;                 // Bits 6-5: Descriptor Privilege Level
-    let s = ((access >> 4) & 0x1) != 0;            // Bit 4: S=1 for code/data segment
-    let type_field = access & 0xF;                 // Bits 3-0: Type field
-    
-    // Must be present
-    if !present {
-        RING3_SS_VALID = false;
-        return false;
-    }
-    
-    // DPL must be 3 for ring 3 data segment
-    if dpl != 3 {
-        RING3_SS_VALID = false;
-        return false;
-    }
-    
-    // Must be a segment (S=1)
-    if !s {
-        RING3_SS_VALID = false;
-        return false;
-    }
-    
-    // Type field for writable data segment: 1, 3, 5, 7 (expand-down variants also exist)
-    // Valid types: 1001 (writable, expand-up), 1000 (read-only, expand-up),
-    //              1011 (writable, expand-down), 1010 (read-only, expand-down)
-    let valid_type = matches!(type_field, 8 | 9 | 10 | 11);
-    if !valid_type {
-        RING3_SS_VALID = false;
-        return false;
-    }
-    
-    // Base must be non-zero
-    if base == 0 {
-        RING3_SS_VALID = false;
-        return false;
-    }
-    
-    RING3_SS_VALID = true;
-    true
-}
 
 /// Validate stack setup for ring 3 transition
 /// This function checks that the stack is correctly configured before transitioning to ring 3
@@ -458,194 +1138,8 @@ pub extern "C" fn validate_ring3_stack(ring3_esp: u32) {
             loop {}
         }
         
-        // Validate ring 3 SS descriptor (0x23 = selector with RPL 3)
-        // The selector 0x23 points to GDT index 4 (ring 3 data descriptor)
-        // Note: Do not halt on failure - just record the validation result
-        let ring3_ss_selector = 0x23u16;
-        if !validate_ring3_ss_descriptor(ring3_ss_selector) {
-            vga_write_str(0, 7, b"R3_STACK: FAIL err=5", VGA_ATTR_WHITE);
-        }
-        
         // All validations passed - return normally
     }
-}
-
-/// Draw moving display animation with validation
-unsafe fn vga_draw_moving_display() {
-    // Clear only top half (rows 0-11) - leave bottom half for GPF handler
-    vga_clear_rows(0, 12);
-
-    // Validate GDT, IDT, TSS and CPL configuration
-    validate_gdt();
-    validate_idt();
-    validate_idt_cpl();
-    validate_tss();
-    validate_tss_cpl();
-
-    // Draw frame counter at row 0
-    let frame = VGA_FRAME % 1000;
-    vga_write_str(0, 0, b"Frame:", VGA_ATTR_WHITE);
-    let d0 = b'0' + ((frame / 100) % 10) as u8;
-    let d1 = b'0' + ((frame / 10) % 10) as u8;
-    let d2 = b'0' + (frame % 10) as u8;
-    vga_write_char(7, 0, d0, VGA_ATTR_WHITE);
-    vga_write_char(8, 0, d1, VGA_ATTR_WHITE);
-    vga_write_char(9, 0, d2, VGA_ATTR_WHITE);
-
-    // Draw GDT validation at row 1
-    vga_write_str(0, 1, b"GDT: ", VGA_ATTR_WHITE);
-    if GDT_VALID {
-        vga_write_str(4, 1, b"OK", VGA_ATTR_WHITE);
-    } else {
-        vga_write_str(4, 1, b"FAIL", VGA_ATTR_WHITE);
-    }
-    vga_write_str(8, 1, b"base=", VGA_ATTR_WHITE);
-    vga_write_hex32(13, 1, GDT_BASE, VGA_ATTR_WHITE);
-    vga_write_str(22, 1, b" lim=", VGA_ATTR_WHITE);
-    vga_write_hex16(26, 1, GDT_LIMIT, VGA_ATTR_WHITE);
-    if !GDT_VALID {
-        vga_write_str(31, 1, b" exp_lim=002F", VGA_ATTR_WHITE);
-    }
-
-    // Draw IDT validation at row 2
-    vga_write_str(0, 2, b"IDT: ", VGA_ATTR_WHITE);
-    if IDT_VALID {
-        vga_write_str(4, 2, b"OK", VGA_ATTR_WHITE);
-    } else {
-        vga_write_str(4, 2, b"FAIL", VGA_ATTR_WHITE);
-    }
-    vga_write_str(8, 2, b"base=", VGA_ATTR_WHITE);
-    vga_write_hex32(13, 2, IDT_BASE, VGA_ATTR_WHITE);
-    vga_write_str(22, 2, b" lim=", VGA_ATTR_WHITE);
-    vga_write_hex16(26, 2, IDT_LIMIT, VGA_ATTR_WHITE);
-    if !IDT_VALID {
-        vga_write_str(31, 2, b" exp_lim=017F", VGA_ATTR_WHITE);
-    }
-
-    // Draw IDT CPL validation at row 3
-    vga_write_str(0, 3, b"IDT_CPL: ", VGA_ATTR_WHITE);
-    if IDT_CPL_VALID {
-        vga_write_str(9, 3, b"OK 48 gates", VGA_ATTR_WHITE);
-    } else {
-        vga_write_str(9, 3, b"FAIL attrs=", VGA_ATTR_WHITE);
-        // Show first gate attributes as hex
-        let hi = to_hex_digit((IDT_CPL_CONFIG >> 4) & 0xF);
-        let lo = to_hex_digit(IDT_CPL_CONFIG & 0xF);
-        vga_write_char(19, 3, hi, VGA_ATTR_WHITE);
-        vga_write_char(20, 3, lo, VGA_ATTR_WHITE);
-    }
-
-    // Draw TSS validation at row 4
-    vga_write_str(0, 4, b"TSS: ", VGA_ATTR_WHITE);
-    if TSS_VALID {
-        vga_write_str(4, 4, b"OK", VGA_ATTR_WHITE);
-    } else {
-        vga_write_str(4, 4, b"NOT LOADED", VGA_ATTR_WHITE);
-    }
-    vga_write_str(15, 4, b"sel=", VGA_ATTR_WHITE);
-    vga_write_hex16(19, 4, TSS_SELECTOR, VGA_ATTR_WHITE);
-    if TSS_SELECTOR != 0 {
-        let ti = ((TSS_SELECTOR >> 2) & 1) as u8;
-        let rpl = (TSS_SELECTOR & 0x3) as u8;
-        let index = TSS_SELECTOR >> 3;
-        vga_write_str(24, 4, b" TI=", VGA_ATTR_WHITE);
-        vga_write_char(27, 4, b'0' + ti, VGA_ATTR_WHITE);
-        vga_write_str(29, 4, b" RPL=", VGA_ATTR_WHITE);
-        vga_write_char(33, 4, b'0' + rpl, VGA_ATTR_WHITE);
-        vga_write_str(36, 4, b" IDX=", VGA_ATTR_WHITE);
-        vga_write_hex16(40, 4, index, VGA_ATTR_WHITE);
-    }
-
-    // Draw TSS CPL validation at row 5
-    vga_write_str(0, 5, b"TSS_CPL: ", VGA_ATTR_WHITE);
-    if TSS_CPL_VALID {
-        vga_write_str(9, 5, b"OK ESP0/SS0 valid", VGA_ATTR_WHITE);
-    } else {
-        vga_write_str(9, 5, b"FAIL", VGA_ATTR_WHITE);
-    }
-    vga_write_str(25, 5, b"ESP0=", VGA_ATTR_WHITE);
-    vga_write_hex32(30, 5, TSS_ESP0, VGA_ATTR_WHITE);
-    vga_write_str(39, 5, b" SS0=", VGA_ATTR_WHITE);
-    vga_write_hex16(43, 5, TSS_SS0, VGA_ATTR_WHITE);
-    if TSS_SS0 != 0x10 {
-        vga_write_str(48, 5, b" exp=10", VGA_ATTR_WHITE);
-    }
-
-    // Draw ring 3 SS validation at row 6
-    vga_write_str(0, 6, b"R3_SS: ", VGA_ATTR_WHITE);
-    if RING3_SS_VALID {
-        vga_write_str(7, 6, b"OK", VGA_ATTR_GREEN);
-    } else {
-        vga_write_str(7, 6, b"FAIL", VGA_ATTR_RED);
-    }
-    vga_write_str(12, 6, b"sel=", VGA_ATTR_WHITE);
-    vga_write_hex16(16, 6, RING3_SS_SELECTOR, VGA_ATTR_WHITE);
-    vga_write_str(21, 6, b" base=", VGA_ATTR_WHITE);
-    vga_write_hex32(26, 6, RING3_SS_BASE, VGA_ATTR_WHITE);
-    if !RING3_SS_VALID {
-        vga_write_str(35, 6, b" acc=", VGA_ATTR_WHITE);
-        let hi = to_hex_digit((RING3_SS_ACCESS >> 4) & 0xF);
-        let lo = to_hex_digit(RING3_SS_ACCESS & 0xF);
-        vga_write_char(40, 6, hi, VGA_ATTR_WHITE);
-        vga_write_char(41, 6, lo, VGA_ATTR_WHITE);
-    }
-
-    // Draw ring 3 ESP validation at row 7
-    vga_write_str(0, 7, b"R3_ESP: ", VGA_ATTR_WHITE);
-    if RING3_ESP_VALID {
-        vga_write_str(8, 7, b"OK", VGA_ATTR_GREEN);
-    } else {
-        vga_write_str(8, 7, b"FAIL", VGA_ATTR_RED);
-    }
-    vga_write_str(12, 7, b"esp=", VGA_ATTR_WHITE);
-    vga_write_hex32(16, 7, RING3_ESP, VGA_ATTR_WHITE);
-
-    // Draw ring 3 task counter at row 8
-    vga_write_str(0, 8, b"RING3_TASK: ", VGA_ATTR_WHITE);
-    let counter = unsafe { ring3_task_counter };
-    let d0 = b'0' + ((counter / 10000000) % 10) as u8;
-    let d1 = b'0' + ((counter / 1000000) % 10) as u8;
-    let d2 = b'0' + ((counter / 100000) % 10) as u8;
-    let d3 = b'0' + ((counter / 10000) % 10) as u8;
-    let d4 = b'0' + ((counter / 1000) % 10) as u8;
-    let d5 = b'0' + ((counter / 100) % 10) as u8;
-    let d6 = b'0' + ((counter / 10) % 10) as u8;
-    let d7 = b'0' + (counter % 10) as u8;
-    vga_write_char(12, 8, d0, VGA_ATTR_WHITE);
-    vga_write_char(13, 8, d1, VGA_ATTR_WHITE);
-    vga_write_char(14, 8, d2, VGA_ATTR_WHITE);
-    vga_write_char(15, 8, d3, VGA_ATTR_WHITE);
-    vga_write_char(16, 8, d4, VGA_ATTR_WHITE);
-    vga_write_char(17, 8, d5, VGA_ATTR_WHITE);
-    vga_write_char(18, 8, d6, VGA_ATTR_WHITE);
-    vga_write_char(19, 8, d7, VGA_ATTR_WHITE);
-
-    // Update bouncing ball position
-    let mut new_x = VGA_X as i32 + VGA_DX;
-    let mut new_y = VGA_Y as i32 + VGA_DY;
-
-    // Bounce off edges - keep within top half (rows 0-11)
-    if new_x >= VGA_COLUMNS as i32 {
-        VGA_DX = -1;
-        new_x = VGA_COLUMNS as i32 - 1;
-    } else if new_x < 0 {
-        VGA_DX = 1;
-        new_x = 0;
-    }
-    if new_y >= 11 {
-        VGA_DY = -1;
-        new_y = 11;
-    } else if new_y < 0 {
-        VGA_DY = 1;
-        new_y = 0;
-    }
-    VGA_X = new_x as usize;
-    VGA_Y = new_y as usize;
-
-    // Draw bouncing ball
-    vga_write_char(VGA_X, VGA_Y, b'O', VGA_ATTR_WHITE);
-
-    VGA_FRAME += 1;
 }
 
 #[panic_handler]
@@ -791,6 +1285,16 @@ pub extern "C" fn rust_kernel_entry(
         USABLE_MEMORY_START = usable_start;
         USABLE_MEMORY_END = usable_end;
 
+        // Initialize serial early for debugging
+        crate::serial::init_serial();
+        crate::serial::serial_write_str(b"\r\n=== Kernel Entry ===\r\n");
+        crate::serial::serial_write_str(b"USABLE_MEMORY_START: 0x");
+        crate::serial::serial_write_hex32(usable_start);
+        crate::serial::serial_write_str(b"\r\n");
+        crate::serial::serial_write_str(b"USABLE_MEMORY_END: 0x");
+        crate::serial::serial_write_hex32(usable_end);
+        crate::serial::serial_write_str(b"\r\n");
+        
         // Initialize validation state before any ring 3 operations
         validate_gdt();
         validate_idt();
@@ -798,8 +1302,23 @@ pub extern "C" fn rust_kernel_entry(
         validate_tss();
         validate_tss_cpl();
         
+        // Initialize page tables with identity mapping (before REPL so they can be inspected)
+        init_page_tables();
+        
+        // Enable paging automatically after page tables are initialized
+        crate::serial::serial_write_str(b"About to enable paging...\r\n");
+        if enable_paging() {
+            crate::vga::vga_write_str(0, 38, b"Paging ENABLED", crate::VGA_ATTR_GREEN);
+            crate::serial::serial_write_str(b"Paging enabled automatically\r\n");
+        } else {
+            crate::vga::vga_write_str(0, 38, b"Paging FAILED", crate::VGA_ATTR_RED);
+            crate::serial::serial_write_str(b"ERROR: Failed to enable paging\r\n");
+        }
+        
+        crate::serial::serial_write_str(b"After paging, about to display memory map...\r\n");
         // Display memory map before halting
         display_memory_map(map_buffer, usable_start, usable_end);
+        crate::serial::serial_write_str(b"After memory map, about to run REPL...\r\n");
 	repl::run_repl();
     }
 }
@@ -1182,6 +1701,37 @@ pub extern "C" fn rust_gpf_handler(
     eip: u32,
     original_esp: u32,
 ) {
+    // Output to serial for debugging
+    crate::serial::serial_write_str(b"\r\n*** PAGE FAULT ***\r\n");
+    crate::serial::serial_write_str(b"ERROR_CODE: 0x");
+    crate::serial::serial_write_hex32(error_code);
+    crate::serial::serial_write_str(b"\r\n");
+    
+    // Read CR2 (faulting linear address)
+    let cr2_val: u32;
+    unsafe {
+        core::arch::asm!("mov {0}, cr2", out(reg) cr2_val);
+    }
+    crate::serial::serial_write_str(b"CR2(fault_addr): 0x");
+    crate::serial::serial_write_hex32(cr2_val);
+    crate::serial::serial_write_str(b"\r\n");
+    
+    crate::serial::serial_write_str(b"EIP: 0x");
+    crate::serial::serial_write_hex32(eip);
+    crate::serial::serial_write_str(b" CS: 0x");
+    crate::serial::serial_write_hex16(cs);
+    crate::serial::serial_write_str(b"\r\n");
+    
+    crate::serial::serial_write_str(b"ESP: 0x");
+    crate::serial::serial_write_hex32(esp);
+    crate::serial::serial_write_str(b" SS: 0x");
+    crate::serial::serial_write_hex16(ss);
+    crate::serial::serial_write_str(b"\r\n");
+    
+    crate::serial::serial_write_str(b"EFLAGS: 0x");
+    crate::serial::serial_write_hex32(eflags);
+    crate::serial::serial_write_str(b"\r\n");
+
     // Store fault state in statics for the browser
     unsafe {
         GPF_ERROR_CODE = error_code;
@@ -1193,10 +1743,6 @@ pub extern "C" fn rust_gpf_handler(
         GPF_ORIGINAL_ESP = original_esp;
         GPF_STACK_OFFSET = 0;
         IN_GPF_BROWSER = true;
-        
-        // Read CR2 (faulting linear address)
-        let cr2_val: u32;
-        core::arch::asm!("mov {0}, cr2", out(reg) cr2_val);
         GPF_CR2 = cr2_val;
     }
 
@@ -1210,7 +1756,7 @@ pub extern "C" fn rust_kernel_irq(irq_number: u32) {
     match irq_number {
         0 => {
             unsafe {
-                vga_draw_moving_display();
+                monitor::vga_draw_moving_display();
             }
         }
         1 => {

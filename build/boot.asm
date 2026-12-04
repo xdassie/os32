@@ -9,12 +9,14 @@ section .text align=4
 global _start
 global mb_header
 global ring3_task_counter
+global enable_paging_asm
 extern rust_kernel_entry
 extern rust_kernel_irq
 extern validate_ring3_stack
 extern rust_gpf_handler
 extern rust_debug_handler
 extern rust_display_hardware_status
+extern PAGE_DIRECTORY
 
 %define VGA_ATTR       0x0F
 %define KERNEL_CS      0x08
@@ -1264,6 +1266,37 @@ send_eoi:
     out PIC2_CMD, al
     ret
 
+enable_paging_asm:
+    cli
+
+    ; Fetch the page-directory physical address.
+    mov eax, [esp + 4]
+
+    ; Reject an unaligned address rather than silently loading
+    ; the wrong page directory into CR3.
+    test eax, 0xFFF
+    jnz .invalid_pd
+
+    ; Load the page-directory base.
+    mov cr3, eax
+
+    ; Enable paging (CR0.PG).
+    mov eax, cr0
+    or  eax, 0x80000000
+    mov cr0, eax
+
+    ; Serialize instruction execution after enabling paging.
+    jmp short .paging_enabled
+
+.paging_enabled:
+    ret
+
+.invalid_pd:
+    ; Invalid page-directory address: stop rather than continue
+    ; with an unpredictable paging configuration.
+    cli
+    hlt
+    jmp .invalid_pd
 
 kernel:
     ; GDT and IDT have already been initialized.

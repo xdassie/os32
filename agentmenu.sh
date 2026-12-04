@@ -75,11 +75,11 @@ isoinfo -l -i os32.iso 2>/dev/null | grep -E "(os32\.elf|loopback\.cfg|grub\.cfg
 
 echo ""
 echo "=== Testing in QEMU (CD-ROM) ==="
-timeout 8 qemu-system-i386 -m 512 -nographic -cdrom os32.iso -boot d -serial stdio 2>&1 | tail -10 || true
+qemu-system-i386 -d int -no-reboot -m 128  -cdrom os32.iso -boot d -serial stdio 2>&1 
 
 echo ""
 echo "=== Testing in QEMU (HD/loopback) ==="
-timeout 8 qemu-system-i386 -m 512 -nographic -drive file=os32.iso,format=raw,if=ide -serial stdio 2>&1 | tail -10 || true
+qemu-system-i386 -d int -no-reboot -m 128  -drive file=os32.iso,format=raw,if=ide -serial stdio 2>&1 
 
 echo ""
 echo "=== Super Grub2 Disk USB Testing ==="

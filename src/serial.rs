@@ -1,37 +1,51 @@
-// Serial port (UART 16550) output module
+// Serial port (UART 16550) output module using uart_16550 crate
 
-use core::sync::atomic::{AtomicBool, Ordering};
+use uart_16550::SerialPort;
+use spin::Once;
+use core::cell::UnsafeCell;
 
-static UART_INITIALIZED: AtomicBool = AtomicBool::new(false);
+// Wrapper to make UnsafeCell Sync (safe in single-threaded kernel context)
+struct SyncUnsafeCell<T>(UnsafeCell<T>);
+
+unsafe impl<T> Sync for SyncUnsafeCell<T> {}
+
+impl<T> SyncUnsafeCell<T> {
+    fn new(val: T) -> Self {
+        SyncUnsafeCell(UnsafeCell::new(val))
+    }
+    
+    fn get(&self) -> *mut T {
+        self.0.get()
+    }
+}
+
+static SERIAL_PORT: Once<SyncUnsafeCell<SerialPort>> = Once::new();
 
 /// Initialize serial port at COM1 (0x3F8)
 pub fn init_serial() {
-    if UART_INITIALIZED.swap(true, Ordering::SeqCst) {
-        return;
+    SERIAL_PORT.call_once(|| {
+        let port = unsafe { SerialPort::new(0x3F8) };
+        let port = SyncUnsafeCell::new(port);
+        // Initialize the port
+        unsafe { (*port.get()).init(); }
+        port
+    });
+}
+
+/// Get serial port reference for writing
+#[inline]
+pub fn get_serial() -> &'static mut SerialPort {
+    unsafe {
+        let cell = SERIAL_PORT.get().expect("Serial port not initialized");
+        &mut *cell.get()
     }
-    
-    // Serial port is ready to use - we just use direct register access
 }
 
 /// Write a single character to serial port
 #[inline]
 pub fn serial_write_char(c: u8) {
-    if !UART_INITIALIZED.load(Ordering::SeqCst) {
-        return;
-    }
-    
-    unsafe {
-        // Direct register access for speed
-        // Wait for THR (Transmitter Holding Register) to be empty
-        loop {
-            let status = core::ptr::read_volatile(0x3F9 as *const u8);
-            if status & 0x20 != 0 {
-                break;
-            }
-        }
-        // Write to THR (same address as DLL)
-        core::ptr::write_volatile(0x3F8 as *mut u8, c);
-    }
+    let serial = get_serial();
+    serial.send(c);
 }
 
 /// Write a single byte character to serial port (alias for serial_write_char)
@@ -40,14 +54,15 @@ pub fn serial_write_byte(c: u8) {
     serial_write_char(c);
 }
 
-/// Write a null-terminated byte string to serial port
+/// Write a byte string to serial port
 #[inline]
 pub fn serial_write_str(s: &[u8]) {
+    let serial = get_serial();
     for &c in s {
         if c == 0 {
             break;
         }
-        serial_write_char(c);
+        serial.send(c);
     }
 }
 

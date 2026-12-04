@@ -17,4 +17,5 @@ debug = true
 [dependencies]
 pc-keyboard = { version = "0.9", default-features = false }
 spin = { version = "0.9", default-features = false, features = ["spin_mutex", "lazy"] }
+uart_16550 = { version = "0.4", default-features = false }
 
